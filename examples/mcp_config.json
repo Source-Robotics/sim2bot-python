@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "sim2bot": {
+      "command": "sim2bot",
+      "args": ["mcp"]
+    }
+  }
+}

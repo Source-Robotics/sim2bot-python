@@ -1,0 +1,6 @@
+{
+  "type": "joint_position",
+  "id": "9b1d2e3f4a5c6d7e",
+  "robot": "robot_k3j9x2",
+  "q": [0, -0.45, 0, -2.2, 0, 1.75, 0.8]
+}

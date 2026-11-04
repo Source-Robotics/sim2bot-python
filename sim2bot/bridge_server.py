@@ -9,10 +9,15 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import itertools
 import json
 import os
+import re
 import secrets
 import string
+import time
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -50,7 +55,42 @@ DEFAULT_ROOM = "default"
 MAX_ROOM_LENGTH = 80
 ROOM_CHARS = set(string.ascii_letters + string.digits + "._-")
 
-scene_by_room: dict[str, dict[str, list]] = {}
+scene_by_room: dict[str, dict[str, Any]] = {}
+
+# --- Requests and replies -----------------------------------------------------
+#
+# A controller may ask the browser something and wait for the answer: a
+# `{"type": "request", "id", "method", "params"}` message, or any command that
+# carries a string `id`. The relay forwards it to the room's simulator under a
+# relay-made id, remembers who asked, and sends the simulator's `reply` (and any
+# `reply_part` messages before it) back to that controller alone, under the id
+# it chose. The relay never reads the method or the result: the browser decides
+# what a method means and is the only authority for the scene.
+#
+# The relay-made id is what keeps one controller from reading another's
+# replies by guessing ids, and what lets two controllers both use "1".
+
+REQUEST_ID_MAX = 64
+METHOD_PATTERN = re.compile(r"^[a-z][a-z0-9_.]{0,63}$")
+# A controller that never reads its replies, or asks an old browser that never
+# answers, must not grow the table without bound.
+MAX_PENDING_PER_OWNER = 256
+PENDING_TTL_S = 600.0
+
+
+@dataclass
+class PendingRequest:
+    owner: object
+    send: Callable[[dict], Awaitable[None]]
+    original_id: str
+    room: str
+    simulators: set = field(default_factory=set)
+    created: float = field(default_factory=time.monotonic)
+
+
+pending_requests: dict[str, PendingRequest] = {}
+_owner_tags: dict[object, str] = {}
+_owner_counter = itertools.count(1)
 
 video_simulators: set[WebSocket] = set()
 video_controllers: set[WebSocket] = set()
@@ -78,13 +118,142 @@ def websocket_room(websocket: WebSocket, fallback: str = DEFAULT_ROOM) -> str:
 
 def scene_message(room: str = DEFAULT_ROOM) -> dict:
     scene = scene_by_room.get(room, {"robots": [], "cameras": [], "devices": []})
-    return {
+    message = {
         "type": "scene",
         "room": room,
         "robots": scene["robots"],
         "cameras": scene["cameras"],
         "devices": scene.get("devices", []),
     }
+    # What the browser says it supports (protocol version, request methods).
+    # Absent from browsers that predate requests, which is how the SDK tells
+    # "too old to answer" from "slow to answer".
+    if isinstance(scene.get("app"), dict):
+        message["app"] = scene["app"]
+    return message
+
+
+def _owner_tag(owner: object) -> str:
+    tag = _owner_tags.get(owner)
+    if tag is None:
+        tag = f"c{next(_owner_counter)}"
+        _owner_tags[owner] = tag
+    return tag
+
+
+def _expire_pending() -> None:
+    cutoff = time.monotonic() - PENDING_TTL_S
+    for key in [key for key, entry in pending_requests.items() if entry.created < cutoff]:
+        pending_requests.pop(key, None)
+
+
+def error_reply(request_id: object, code: str, message: str, hint: str | None = None) -> dict:
+    error: dict[str, Any] = {"code": code, "message": message}
+    if hint:
+        error["hint"] = hint
+    return {"type": "reply", "id": request_id, "ok": False, "error": error}
+
+
+def valid_request_id(value: object) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= REQUEST_ID_MAX
+
+
+async def route_controller_request(
+    message: dict,
+    room: str,
+    owner: object,
+    send: Callable[[dict], Awaitable[None]],
+) -> None:
+    """Forward a request (or an acknowledged command) and remember who asked."""
+    original_id = message.get("id")
+    if message.get("type") == "request":
+        if not valid_request_id(original_id):
+            await send(error_reply(original_id, "bad_request", "A request needs a string id of 1-64 characters."))
+            return
+        method = message.get("method")
+        if not isinstance(method, str) or not METHOD_PATTERN.match(method):
+            await send(error_reply(original_id, "bad_request", f"Not a method name: {method!r}."))
+            return
+        params = message.get("params", {})
+        if params is not None and not isinstance(params, dict):
+            await send(error_reply(original_id, "bad_request", "A request's params must be an object."))
+            return
+    targets = simulator_targets(room)
+    if not targets:
+        await send(
+            error_reply(
+                original_id,
+                "no_simulator",
+                "No Sim2Bot tab is connected to this bridge"
+                + ("" if room == DEFAULT_ROOM else f" in room {room!r}")
+                + ".",
+                "Open Sim2Bot, sign in, and press Connect in the Python panel.",
+            )
+        )
+        return
+    _expire_pending()
+    if sum(1 for entry in pending_requests.values() if entry.owner is owner) >= MAX_PENDING_PER_OWNER:
+        await send(
+            error_reply(
+                original_id,
+                "too_many_requests",
+                f"More than {MAX_PENDING_PER_OWNER} requests are waiting for an answer.",
+                "Wait for replies before sending more.",
+            )
+        )
+        return
+    relay_id = f"{_owner_tag(owner)}:{original_id}"
+    pending_requests[relay_id] = PendingRequest(
+        owner=owner, send=send, original_id=original_id, room=room, simulators=set(targets)
+    )
+    await broadcast(targets, {**message, "id": relay_id})
+
+
+async def route_simulator_reply(message: dict, simulator: object) -> None:
+    """Send a reply (or one part of a large one) to the controller that asked.
+
+    Only a simulator the request was sent to may answer it.
+    """
+    relay_id = message.get("id")
+    if not isinstance(relay_id, str):
+        return
+    entry = pending_requests.get(relay_id)
+    if entry is None or simulator not in entry.simulators:
+        return
+    if message.get("type") == "reply":
+        pending_requests.pop(relay_id, None)
+    try:
+        await entry.send({**message, "id": entry.original_id})
+    except Exception:
+        pending_requests.pop(relay_id, None)
+
+
+def forget_owner(owner: object) -> None:
+    for key in [key for key, entry in pending_requests.items() if entry.owner is owner]:
+        pending_requests.pop(key, None)
+    _owner_tags.pop(owner, None)
+
+
+async def fail_requests_of_simulator(simulator: object) -> None:
+    """A tab closed: anything only it could have answered fails now, not later."""
+    for key, entry in list(pending_requests.items()):
+        if simulator not in entry.simulators:
+            continue
+        entry.simulators.discard(simulator)
+        if entry.simulators:
+            continue
+        pending_requests.pop(key, None)
+        try:
+            await entry.send(
+                error_reply(
+                    entry.original_id,
+                    "simulator_disconnected",
+                    "The Sim2Bot tab disconnected before it answered.",
+                    "Reconnect the tab; scene edits it had not finished were not applied.",
+                )
+            )
+        except Exception:
+            pass
 
 
 def tcp_port() -> int:
@@ -241,9 +410,23 @@ def promote_latest_simulator(room: str) -> None:
     latest_simulator_by_room.pop(room, None)
 
 
+def without_id(message: dict) -> dict:
+    """A command forwarded without a registered id must not carry one.
+
+    The browser answers any command that has an id, and the relay routes the
+    answer by that id; an unregistered one could name another controller's
+    pending request.
+    """
+    if "id" not in message:
+        return message
+    return {key: value for key, value in message.items() if key != "id"}
+
+
 def forward_to_simulators(message: dict, room: str | None = None) -> None:
     if message.get("type") in COMMAND_TYPES:
-        asyncio.create_task(broadcast(simulator_targets(room or message_room(message)), message))
+        asyncio.create_task(
+            broadcast(simulator_targets(room or message_room(message)), without_id(message))
+        )
 
 
 def forward_telemetry_to_raw(message: dict, room: str) -> None:
@@ -308,10 +491,15 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         "robots": message.get("robots") or [],
                         "cameras": message.get("cameras") or [],
                         "devices": message.get("devices") or [],
+                        **({"app": message["app"]} if isinstance(message.get("app"), dict) else {}),
                     }
                 if old_room != room:
                     await broadcast_status(old_room)
                 await broadcast_status(room)
+                if role == "simulator" and message.get("robots"):
+                    # The browser re-announces after every scene change; pass
+                    # it on so a controller's robot list is never stale.
+                    await broadcast(controller_targets(room), scene_message(room))
                 continue
 
             if msg_type == "describe":
@@ -319,22 +507,39 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 continue
 
             if role is None:
-                role = "simulator" if msg_type == "telemetry" else "controller"
+                role = "simulator" if msg_type in ("telemetry", "reply", "reply_part") else "controller"
                 room = message_room(message, room)
                 register_websocket(websocket, role, room)
                 await broadcast_status(room)
 
-            if role == "controller" and msg_type in COMMAND_TYPES:
-                await broadcast(simulator_targets(message_room(message, room)), message)
+            if role == "controller" and (
+                msg_type == "request"
+                or (msg_type in COMMAND_TYPES and valid_request_id(message.get("id")))
+            ):
+                await route_controller_request(
+                    message, message_room(message, room), websocket, websocket.send_json
+                )
+            elif role == "controller" and msg_type in COMMAND_TYPES:
+                await broadcast(simulator_targets(message_room(message, room)), without_id(message))
             elif role == "simulator" and msg_type == "telemetry":
                 await broadcast(controller_targets(room), message)
                 forward_telemetry_to_raw(message, room)
+            elif role == "simulator" and msg_type in ("reply", "reply_part"):
+                await route_simulator_reply(message, websocket)
+            elif role == "simulator" and msg_type == "ui_event":
+                # A press on a script's panel in the tab: every controller in
+                # the room hears it; the script that owns the panel acts.
+                await broadcast(controller_targets(room), message)
     except WebSocketDisconnect:
         pass
     finally:
         room = websocket_rooms.pop(websocket, room)
+        was_simulator = websocket in simulators
         simulators.discard(websocket)
         controllers.discard(websocket)
+        forget_owner(websocket)
+        if was_simulator:
+            await fail_requests_of_simulator(websocket)
         if latest_simulator_by_room.get(room) is websocket:
             promote_latest_simulator(room)
         if not sockets_in_room(simulators, websocket_rooms, room):
@@ -400,6 +605,14 @@ async def video_endpoint(websocket: WebSocket) -> None:
         video_controllers.discard(websocket)
 
 
+def tcp_sender(writer: asyncio.StreamWriter) -> Callable[[dict], Awaitable[None]]:
+    async def send(message: dict) -> None:
+        writer.write((json.dumps(message) + "\n").encode())
+        await writer.drain()
+
+    return send
+
+
 async def handle_tcp_client(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter
 ) -> None:
@@ -433,11 +646,16 @@ async def handle_tcp_client(
                 message = sanitize_message(message)
                 if message.get("type") == "describe":
                     writer.write((json.dumps(scene_message(room)) + "\n").encode())
+                elif message.get("type") == "request" or (
+                    message.get("type") in COMMAND_TYPES and valid_request_id(message.get("id"))
+                ):
+                    await route_controller_request(message, room, writer, tcp_sender(writer))
                 else:
                     forward_to_simulators(message, room)
     except (ConnectionError, asyncio.IncompleteReadError):
         pass
     finally:
+        forget_owner(writer)
         room = tcp_clients.pop(writer, DEFAULT_ROOM)
         try:
             writer.close()

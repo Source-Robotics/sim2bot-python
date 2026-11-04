@@ -276,3 +276,178 @@ def test_scene_cache_clears_on_simulator_disconnect(bridge):
         ctrl.send(json.dumps({"type": "describe"}))
         scene = recv_json(ctrl, "scene")
         assert scene["robots"] == []
+
+
+# --- requests and replies --------------------------------------------------------
+
+APP = {"protocol": 1, "requests": True, "robot_ids": True, "methods": ["scene.get"]}
+
+
+def hello_sim_app(conn, room=None):
+    message = {"type": "hello", "role": "simulator", "dof": 7, "robots": ROBOTS,
+               "cameras": [], "devices": [], "app": APP}
+    if room:
+        message["room"] = room
+    conn.send(json.dumps(message))
+    recv_json(conn, "bridge_status")
+
+
+def test_request_reply_goes_only_to_the_asker(bridge):
+    with ws(bridge) as sim, ws(bridge) as asker, ws(bridge) as other:
+        hello_sim_app(sim, room="req-a")
+        hello_controller(asker, room="req-a")
+        hello_controller(other, room="req-a")
+
+        asker.send(json.dumps({"type": "request", "id": "1", "method": "scene.get", "params": {}}))
+        request = recv_json(sim, "request")
+        assert request["method"] == "scene.get"
+        assert request["id"] != "1" and request["id"].endswith(":1")  # relay-made
+
+        # A second controller using the same id gets its own relay id.
+        other.send(json.dumps({"type": "request", "id": "1", "method": "scene.get", "params": {}}))
+        second = recv_json(sim, "request")
+        assert second["id"] != request["id"]
+
+        sim.send(json.dumps({"type": "reply", "id": request["id"], "ok": True, "result": {"n": 1}}))
+        reply = recv_json(asker, "reply")
+        assert reply == {"type": "reply", "id": "1", "ok": True, "result": {"n": 1}}
+        with pytest.raises(AssertionError):
+            recv_json(other, "reply", timeout=0.3)
+
+        sim.send(json.dumps({"type": "reply", "id": second["id"], "ok": True, "result": {"n": 2}}))
+        assert recv_json(other, "reply")["result"] == {"n": 2}
+
+
+def test_reply_parts_arrive_before_the_reply(bridge):
+    with ws(bridge) as sim, ws(bridge) as ctrl:
+        hello_sim_app(sim, room="req-parts")
+        hello_controller(ctrl, room="req-parts")
+        ctrl.send(json.dumps({"type": "request", "id": "shot", "method": "sim.screenshot", "params": {}}))
+        relay_id = recv_json(sim, "request")["id"]
+        sim.send(json.dumps({"type": "reply_part", "id": relay_id, "index": 0, "data": "AAAA"}))
+        sim.send(json.dumps({"type": "reply_part", "id": relay_id, "index": 1, "data": "BBBB"}))
+        sim.send(json.dumps({"type": "reply", "id": relay_id, "ok": True, "result": {}, "parts": 2}))
+        assert recv_json(ctrl, "reply_part")["data"] == "AAAA"
+        assert recv_json(ctrl, "reply_part")["index"] == 1
+        final = recv_json(ctrl, "reply")
+        assert final["id"] == "shot" and final["parts"] == 2
+
+
+def test_request_without_a_simulator_fails_at_once(bridge):
+    with ws(bridge) as ctrl:
+        hello_controller(ctrl, room="req-empty")
+        ctrl.send(json.dumps({"type": "request", "id": "x", "method": "scene.get", "params": {}}))
+        reply = recv_json(ctrl, "reply", timeout=1.0)
+        assert reply["ok"] is False
+        assert reply["error"]["code"] == "no_simulator"
+        assert "req-empty" in reply["error"]["message"]
+
+
+def test_bad_requests_are_refused_by_the_relay(bridge):
+    with ws(bridge) as sim, ws(bridge) as ctrl:
+        hello_sim_app(sim, room="req-bad")
+        hello_controller(ctrl, room="req-bad")
+        ctrl.send(json.dumps({"type": "request", "id": "y", "method": "Bad Method!", "params": {}}))
+        assert recv_json(ctrl, "reply")["error"]["code"] == "bad_request"
+        ctrl.send(json.dumps({"type": "request", "id": "z" * 65, "method": "scene.get"}))
+        assert recv_json(ctrl, "reply")["error"]["code"] == "bad_request"
+
+
+def test_closing_the_tab_fails_waiting_requests(bridge):
+    with ws(bridge) as ctrl:
+        hello_controller(ctrl, room="req-close")
+        sim = ws(bridge)
+        hello_sim_app(sim, room="req-close")
+        ctrl.send(json.dumps({"type": "request", "id": "w", "method": "scene.get", "params": {}}))
+        recv_json(sim, "request")
+        sim.close()
+        reply = recv_json(ctrl, "reply")
+        assert reply["id"] == "w"
+        assert reply["error"]["code"] == "simulator_disconnected"
+
+
+def test_only_the_asked_simulator_may_answer(bridge):
+    with ws(bridge) as sim, ws(bridge) as stranger, ws(bridge) as ctrl:
+        hello_sim_app(sim, room="req-own")
+        hello_sim_app(stranger, room="req-other")
+        hello_controller(ctrl, room="req-own")
+        ctrl.send(json.dumps({"type": "request", "id": "q", "method": "scene.get", "params": {}}))
+        relay_id = recv_json(sim, "request")["id"]
+        stranger.send(json.dumps({"type": "reply", "id": relay_id, "ok": True, "result": {"forged": True}}))
+        with pytest.raises(AssertionError):
+            recv_json(ctrl, "reply", timeout=0.3)
+        sim.send(json.dumps({"type": "reply", "id": relay_id, "ok": True, "result": {"real": True}}))
+        assert recv_json(ctrl, "reply")["result"] == {"real": True}
+
+
+def test_command_with_an_id_is_acknowledged(bridge):
+    with ws(bridge) as sim, ws(bridge) as ctrl:
+        hello_sim_app(sim, room="req-ack")
+        hello_controller(ctrl, room="req-ack")
+        ctrl.send(json.dumps({"type": "joint_position", "id": "m1", "robot": "franka_primary", "q": [0.1] * 7}))
+        command = recv_json(sim, "joint_position")
+        assert command["robot"] == "franka_primary"
+        sim.send(json.dumps({"type": "reply", "id": command["id"], "ok": True, "result": {}}))
+        assert recv_json(ctrl, "reply")["id"] == "m1"
+
+
+def test_unregistered_command_ids_are_stripped(bridge):
+    with ws(bridge) as sim, ws(bridge) as ctrl:
+        hello_sim_app(sim, room="req-strip")
+        hello_controller(ctrl, room="req-strip")
+        ctrl.send(json.dumps({"type": "stop", "id": "x" * 100}))
+        command = recv_json(sim, "stop")
+        assert "id" not in command
+
+
+def test_app_capabilities_reach_describe_and_rehello_is_broadcast(bridge):
+    with ws(bridge) as sim, ws(bridge) as ctrl:
+        hello_controller(ctrl, room="req-app")
+        hello_sim_app(sim, room="req-app")
+        pushed = recv_json(ctrl, "scene")
+        assert pushed["app"]["requests"] is True
+        ctrl.send(json.dumps({"type": "describe"}))
+        scene = recv_json(ctrl, "scene")
+        assert scene["app"] == APP
+
+
+def test_sdk_request_round_trip_through_the_relay(bridge):
+    """The SDK's own request plumbing against the real relay."""
+    import threading
+
+    from sim2bot import SceneError, Sim
+
+    with ws(bridge) as sim_ws:
+        hello_sim_app(sim_ws, room="req-sdk")
+
+        def answer():
+            request = recv_json(sim_ws, "request", timeout=5)
+            if request["method"] == "scene.get":
+                sim_ws.send(json.dumps({"type": "reply", "id": request["id"], "ok": True,
+                                        "result": {"environment": "studio", "objects": [], "robots": []}}))
+            request = recv_json(sim_ws, "request", timeout=5)
+            sim_ws.send(json.dumps({"type": "reply", "id": request["id"], "ok": False,
+                                    "error": {"code": "unknown_asset", "message": "No object called \"aple\".",
+                                              "details": {"suggestions": ["apple"]}}}))
+
+        thread = threading.Thread(target=answer, daemon=True)
+        thread.start()
+        with Sim(url=f"ws://127.0.0.1:{bridge['ws']}/ws", room="req-sdk") as client:
+            assert client.scene.environment == "studio"
+            with pytest.raises(SceneError) as caught:
+                client.scene.add_object("aple")
+            assert caught.value.suggestions == ["apple"]
+        thread.join(timeout=5)
+
+
+def test_ui_events_reach_the_controllers_in_the_room(bridge):
+    with ws(bridge) as sim, ws(bridge) as ctrl, ws(bridge) as elsewhere:
+        hello_sim_app(sim, room="ui-room")
+        hello_controller(ctrl, room="ui-room")
+        hello_controller(elsewhere, room="ui-other")
+        time.sleep(0.2)
+        sim.send(json.dumps({"type": "ui_event", "panel": "panel_1", "control": "c1", "event": "click"}))
+        event = recv_json(ctrl, "ui_event")
+        assert event["control"] == "c1" and event["panel"] == "panel_1"
+        with pytest.raises(AssertionError):
+            recv_json(elsewhere, "ui_event", timeout=0.3)

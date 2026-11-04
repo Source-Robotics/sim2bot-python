@@ -1,0 +1,20 @@
+{
+  "type": "request",
+  "id": "5d0c8e2a71f94b36",
+  "method": "ui.set",
+  "params": {
+    "panel": {
+      "id": "panel_3f9a0c1d2e4b",
+      "title": "Pick demo",
+      "visible": true,
+      "busy": true,
+      "controls": [
+        { "id": "text_1", "kind": "text", "label": "", "enabled": true, "visible": true, "value": "Picking the apple" },
+        { "id": "button_2", "kind": "button", "label": "Pick the apple", "enabled": true, "visible": true, "style": "primary", "while_busy": false, "busy": true },
+        { "id": "button_3", "kind": "button", "label": "Stop", "enabled": true, "visible": true, "hint": "Ask the running action to stop", "style": "danger", "while_busy": true, "busy": false },
+        { "id": "toggle_4", "kind": "toggle", "label": "Slow motion", "enabled": true, "visible": true, "value": false }
+      ]
+    },
+    "ttl": 10.0
+  }
+}

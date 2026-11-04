@@ -1,0 +1,17 @@
+{
+  "type": "hello",
+  "role": "simulator",
+  "dof": 7,
+  "robots": [
+    { "id": "robot_k3j9x2", "index": 0, "name": "Franka Emika Panda", "dof": 7, "model": "franka-emika-panda" }
+  ],
+  "cameras": [],
+  "devices": [],
+  "app": {
+    "protocol": 1,
+    "requests": true,
+    "robot_ids": true,
+    "methods": ["catalog.list", "scene.apply", "scene.get", "sim.screenshot", "ui.clear", "ui.set"],
+    "limits": { "edits": 200, "objects": 300, "reply_part_bytes": 524288 }
+  }
+}

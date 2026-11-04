@@ -1,0 +1,12 @@
+{
+  "type": "request",
+  "id": "5f2c1a9e0b7d4c3a",
+  "method": "scene.apply",
+  "params": {
+    "edits": [
+      { "op": "add", "type": "object", "key": "k1", "kind": "table", "name": "table", "at": [0.55, 0, 0], "size": [0.6, 0.8, 0.4] },
+      { "op": "add", "type": "object", "key": "k2", "kind": "apple", "on": "k1" }
+    ],
+    "dry_run": false
+  }
+}

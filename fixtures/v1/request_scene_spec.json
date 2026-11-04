@@ -1,0 +1,18 @@
+{
+  "type": "request",
+  "id": "a41e07c2d9b85f61",
+  "method": "scene.apply",
+  "params": {
+    "spec": {
+      "environment": "studio",
+      "robots": [{ "name": "arm", "model": "franka-emika-panda", "at": [0, 0, 0], "yaw": 0 }],
+      "objects": [
+        { "name": "table", "kind": "table", "at": [0.55, 0, 0], "size": [0.6, 0.8, 0.4] },
+        { "name": "apple", "kind": "apple", "on": "table" }
+      ],
+      "cameras": [{ "name": "overhead", "at": [1.2, 0, 0.9], "look_at": "apple", "fov": 50 }],
+      "lights": [{ "name": "key", "kind": "spot", "at": [0.5, 0, 1.5], "look_at": "table" }]
+    },
+    "dry_run": true
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "type": "ui_event",
+  "panel": "panel_3f9a0c1d2e4b",
+  "control": "toggle_4",
+  "event": "change",
+  "value": true
+}

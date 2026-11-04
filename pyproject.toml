@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sim2bot"
 version = "0.1.0"
-description = "Python client for the Sim2Bot browser robot simulator"
+description = "Python SDK for the Sim2Bot API: build scenes and drive robots in the Sim2Bot browser simulator"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"

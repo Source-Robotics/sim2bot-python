@@ -1,6 +1,8 @@
 # Sim2Bot bridge protocol v1
 
-The bridge protocol is JSON over WebSocket, TCP newline-delimited JSON, or UDP
+The bridge protocol is the Sim2Bot API's wire format: what the Python SDK and
+`sim2bot mcp` speak, and what a client in any other language can speak to
+Sim2Bot directly. It is JSON over WebSocket, TCP newline-delimited JSON, or UDP
 datagrams. Binary camera frames use the separate `/video` WebSocket, framed as
 described under [Camera frames](#camera-frames).
 
@@ -59,6 +61,12 @@ Timing summary:
 - Latest-state telemetry includes `q`/`qd`/`qdd`/`qddd` and full TCP pose plus
   linear/angular velocity, acceleration, and jerk. The legacy `tcp: [x,y,z]`
   field remains available.
+- `gripper` is the *commanded* opening fraction. `gripperOpening` is the
+  gripper as measured: `kind` (`prismatic` or `revolute`), `actual` and
+  `commanded` (metres between sliding fingers, radians for a hinged jaw),
+  `velocity` (per second, negative while closing) and `effort` (the motor's
+  force, N or N·m). Fingers closed on an object stop short: `actual` stays at
+  the object's width while `commanded` reads closed.
 - Camera subscriptions are clamped to 1–30 FPS.
 - Commands are forwarded immediately, but the current browser simulator applies
   the newest command on the next visible-tab sim tick, normally around 60 Hz.
@@ -76,10 +84,13 @@ fixture is right: it is the file both implementations are tested against.
 
 | Message | Payload | Notes |
 | --- | --- | --- |
-| `hello` | `role: "simulator" \| "controller"` | First message on any connection |
+| `hello` | `role: "simulator" \| "controller"` | First message on any connection. A simulator's hello also carries `robots`, `cameras`, `devices` and, from browsers that answer requests, `app` (below) |
 | `describe` | — | Asks for the room's announced robots, cameras and room devices |
-| `scene` | *(reply)* `robots[]`, `cameras[]`, `devices[]` | The bridge's answer to `describe`, served from its cached simulator hello |
+| `scene` | *(reply)* `robots[]`, `cameras[]`, `devices[]`, `app?` | The bridge's answer to `describe`, served from its cached simulator hello. Also pushed to every controller in the room whenever the browser re-announces (a robot added or removed) |
 | `bridge_status` | *(broadcast)* connected-controller count | Sent by the bridge; not something a controller sends |
+| `request` | `id`, `method`, `params` | A question the browser answers once; see [Requests and replies](#requests-and-replies) |
+| `reply` | `id`, `ok`, `result` or `error`, `parts?` | The answer, sent only to the controller that asked |
+| `reply_part` | `id`, `index`, `data` (base64) | One piece of a binary result, sent before its `reply` |
 
 ### Driving a robot
 
@@ -152,3 +163,212 @@ room doors/windows (`id`, `name`, `kind`, `motion`, `wall`, `maxOpenDeg`).
 Robot index 0 telemetry includes the scene-level `roomDevices` state array with
 each opening's normalized requested `target`, measured normalized `position`,
 and hinge `velocity` in rad/s.
+
+## Requests and replies
+
+Added in October 2026 (SDK 0.2). Everything above still works unchanged; a
+browser or bridge that predates requests simply never answers one, and the SDK
+tells that apart from a slow answer by the `app` object below.
+
+### What the browser supports
+
+A simulator hello (and so every `scene` message) from a browser that answers
+requests carries:
+
+```json
+"app": {
+  "protocol": 1,
+  "requests": true,
+  "robot_ids": true,
+  "methods": ["catalog.list", "scene.apply", "scene.get", "..."],
+  "limits": { "edits": 200, "objects": 300, "reply_part_bytes": 524288 }
+}
+```
+
+`robot_ids: true` means commands may address a robot by its stable scene `id`
+instead of its index (below).
+
+### The exchange
+
+1. The controller sends `{"type": "request", "id": "<1-64 chars>", "method": "scene.get", "params": {}}`.
+   Method names are lowercase letters, digits, `_` and `.`.
+2. The bridge forwards it to the room's simulator under an id of its own
+   (`c<n>:<your id>`) and remembers who asked. Two controllers may use the same
+   ids; neither can read the other's replies.
+3. The browser answers exactly once:
+   `{"type": "reply", "id": ..., "ok": true, "result": {...}}`, or
+   `{"type": "reply", "id": ..., "ok": false, "error": {"code", "message", "hint?", "details?"}}`.
+   A binary result (a PNG, a zip) is sent first as `reply_part` messages of at
+   most 512 KiB of base64 each, `index` from 0; the `reply` then says
+   `"parts": n`. Join the decoded parts in index order.
+4. The bridge passes the reply (and parts) to the asker alone, under the id it
+   chose.
+
+The bridge itself answers, without bothering the browser, when there is no
+simulator in the room (`no_simulator`), when the request is malformed
+(`bad_request`), when one controller has 256 unanswered requests
+(`too_many_requests`), and when the tab closes before answering
+(`simulator_disconnected`). Only a simulator a request was sent to may answer
+it.
+
+### Acknowledged commands
+
+Any command above may carry an `id`. The browser then replies once it has
+applied the command (`result: {"robot": "<id>"}`) or says why it did not:
+`unknown_robot`, `wrong_length` (the joint vector does not match the robot), or
+`bad_command` (a malformed payload, which a command without an id has always
+been silently dropped for). The SDK uses this for `wait=True`.
+
+`robot` may be an index or, where `app.robot_ids` is set, the robot's stable
+scene id. An id keeps addressing the same robot after others are added or
+removed; an index does not.
+
+### Methods
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `sim.info` | — | the `app` object, plus `environment` and item counts |
+| `sim.state` | — | `paused`, `time` (MuJoCo s), `timestep` (s), `busy` |
+| `sim.performance` | — | `frame_hz`, `physics_step_hz`, `real_time_factor`, `paused`, `runtime`, `dynamics`, `feedforward`, `step_spacing_ms`, `command_delay_ms`, `telemetry_hz`, `camera_fps`, `robots[]` (`id`, `name`, `commands_per_s`, `lag_ms`: how far behind its commanded targets the arm follows, null without enough motion; `trail_mm`) |
+| `sim.pause` / `sim.resume` | — | `paused` |
+| `sim.run_for` | `seconds` (0.001–600), `timeout?` (s) | `time`, `ran`, `paused`. A paused simulation advances and pauses again; a running one keeps running |
+| `sim.screenshot` | `view?` (`current`, `top`, `front`, `side`, `back`, `three-quarter`) or `camera?` (a camera id), `width?`, `height?` (16–2048) | `mime`, `width`, `height`, `bytes`; PNG in parts |
+| `sim.depth` | as `sim.screenshot` (16–1920 × 16–1080) | `width`, `height`, `format: "float32"`, `unit: "m"`, `intrinsics` (`fx`, `fy`, `cx`, `cy`); little-endian float32 per pixel in parts, rows from the top, 0 = nothing hit |
+| `sim.segmentation` | as `sim.depth` | `width`, `height`, `format: "uint16"`, `legend[]` (`label`, `type`, `id`, `name`), `intrinsics`; little-endian uint16 per pixel in parts, 0 = background |
+| `physics.get` | — | `gravity` (m/s², Z), `floor_friction`, `timestep`, `cone`, `impratio`, `integrator`, `iterations`, `feedforward`, `dynamics` (`physics`, `kinematic`, `hybrid`), `runtime` (`page` or `worker`), `command_delay_ms` (`p50`, `p95`, `max`, `count`: how long recent commands waited to be used) |
+| `physics.set` | `gravity?`, `floor_friction?`, `cone?` (`elliptic`, `pyramidal`), `impratio?` (1–100), `feedforward?` (bool: velocity feedforward, on by default, saved with the scene, no rebuild) | as `physics.get`, after any rebuild |
+| `catalog.list` | `kind?` (`object`, `robot`, `environment`, `light`, `camera`), `search?` | `items[]`: `id`, `kind`, `name`, `categories`, `description?`, `size?` [w, d, h] m, `mass?`, `fixed?`, `placement?`, `source`, `license?` |
+| `scene.get` | — | `environment`, `robots[]`, `objects[]`, `cameras[]`, `lights[]` (ids, live poses, sizes, `on`), and `spec` |
+| `scene.apply` | `edits[]` or `spec`, `dry_run?`, `seed?` | `ok`, `dry_run`, `results[]`, `notes[]`, `seed` |
+| `scene.settle` | `seconds?` (0.05–10), `threshold?` (m) | `seconds`, `items[]`: `id`, `name`, `moved` (m), `fell`, `tipped` |
+| `scene.contacts` | `object?` (a name or id) | `contacts[]`: `a`, `b`, `a_id`, `b_id`, `position`, `normal`, `force` (N) |
+| `scene.save` | `name` | `name`, `id?` (saved in the signed-in account) |
+| `scene.open` | `name` (or id) | `id`, `name` |
+| `scene.list_saved` | — | `scenes[]`: `id`, `name`, `updated` |
+| `scene.export_mujoco` | — | `name`, `missing[]`, `bytes`; zip in parts |
+| `robot.keyframe` | `robot?`, `name`, `apply?` (default true) | `robot`, `name`, `q` (the keyframe's arm joints), `applied`. With `apply`, the keyframe becomes the joint target; `apply: false` only reads it |
+| `robot.grasp_state` | `robot?` | `held` (an object id or null), `held_name`, `squeeze` (N), `touching[]` (ids), `touching_names[]`, `gripper` (the measured reading below). An object is held when the tool presses it from opposite sides |
+| `robot.ik` | `robot?`, `poses[]` (1–400: `position`, `orientation?` `[x, y, z, w]`), `seed?` (arm joints) | `q[]`, `ok[]`, `position_error[]` (m), `rotation_error[]` (rad), `near_singular[]`. Nothing moves. Each pose is solved from the previous solution (the first from `seed`, or the live arm), so a dense path comes back continuous |
+| `object.attach` | `object`, `robot?` | `object`, `robot` (a kinematic grasp in that robot's hand) |
+| `object.release` | — | `released` |
+| `object.set_pose` | `object`, `position` (centre, m), `quat_xyzw?` | `object`, `position` |
+| `object.force` | `object`, `force` [N, world], `duration?` (s) | `object` |
+| `ui.set` | `panel` (below), `ttl?` (s, 1–60, default 15) | `panel` (its id), `ttl` |
+| `ui.clear` | `panel` (an id) | `panel`, `cleared` |
+
+All positions are world frame, metres, Z up. Quaternions are `[x, y, z, w]`.
+`yaw` and `fov` are degrees.
+
+### Scene edits
+
+`scene.apply` with `edits` applies them in order, all or nothing: the first
+edit that cannot be made fails the batch, the error's `details.edit` says
+which, and the scene is unchanged. A successful batch is one model rebuild and
+one Undo step in the app.
+
+| `op` | Fields | Meaning |
+| --- | --- | --- |
+| `add` | `type`: `object`, `robot`, `camera` or `light`; `key?`; `name?`; and the fields below | Add an item. A `name` that already exists updates that item instead |
+| `update` | `ref`, then any fields of its type | Change an item; placement fields move it |
+| `remove` | `ref` | Remove an item |
+| `clear` | `robots?`, `keep?` (refs) | Remove every object, camera and light (and robot, with `robots: true`) except those kept |
+| `environment` | `id` | Switch the environment preset |
+| `scatter` | `kinds[]`, `keys?`, `names?`, `on?`, `min_gap?`, `seed?` | Add one object per kind, spread over `on` without overlap |
+
+Fields by type:
+
+- **object**: `kind` (catalogue id), `at` ([x, y] on the floor or [x, y, z]:
+  the centre of the object's base), `on`, `next_to` + `side` (`+x`, `-x`, `+y`,
+  `-y`) + `gap`, `inside`, `size` [w, d, h] (exact for primitives, a uniform fit
+  for meshes), `scale`, `mass`, `color` (`#rrggbb` or [r, g, b, a?] 0–1,
+  primitives only), `fixed`, `friction`, `yaw` (keeps a mesh's spawn tilt) or
+  `quat_xyzw`.
+- **robot**: `model` (catalogue id), `at`, `yaw`, `on`, `next_to`, `side`, `gap`.
+- **camera**: `at` (required), `look_at` (a ref or [x, y, z]; default the scene's
+  centre), `fov`.
+- **light**: `kind` (`point`, `spot`, `directional`, `area`), `at`, `look_at`,
+  `color`, `intensity`.
+
+A `ref` (and `on`, `next_to`, `inside`, `look_at`) is an item's id, its name, the
+label the Scene Tree shows (`cube 2`), the `key` of an item added earlier in the
+same batch, or for a robot its catalogue model when only one such robot is in
+the scene. `on` also takes `"floor"`.
+
+Placement rules: `on` finds the free spot nearest the support's centre (or
+nearest `at`); `next_to` stays on the surface `on` names, or else on the
+reference's own support, and without a `side` takes the side with the most
+room; `inside` drops the object in from
+just above the container. When nothing fits the batch fails with `no_space`.
+An explicit `at` is honoured even when it overlaps, with a note. A scene always
+keeps one robot: clearing every robot without adding one keeps the first, with
+a note.
+
+Results carry, per edit, `op`, `type`, `edit` (its index), `id`, `key`,
+`name`, `label`, `kind`, `pose` (`position` of the centre, `quat_xyzw`), `at`,
+`size`, `on`, `side` and `notes`.
+
+### Scene documents
+
+`scene.apply` with `spec` makes the scene match a document with the sections
+`environment`, `robots`, `objects`, `cameras` and `lights`. Items carrying an
+`id`, or the `name` of an existing item, are kept and updated; items the
+document leaves out are removed; the rest are added. Robots are left alone
+when the document has no `robots` section. Objects that rest `on`, sit
+`next_to` or drop `inside` another document object are placed after it.
+`scene.get` returns the current scene in this shape as `spec`, so reading,
+editing and applying round-trips without changing ids.
+
+### Script panels
+
+A script can show a panel of controls over the 3D view (`Sim.panel()` in the
+SDK). `ui.set` draws or redraws a whole panel; the browser keeps it for `ttl`
+seconds, so the script sends it again every few seconds while it runs and a
+script that dies leaves nothing behind for long. `ui.set` and `ui.clear` are
+answered at once, even while a long request from the same script is still
+running. A tab shows at most four panels; a fifth is refused with `too_many`.
+
+```json
+{ "id": "panel_3f9a0c1d2e4b", "title": "Pick demo", "visible": true, "busy": false,
+  "controls": [
+    { "id": "button_2", "kind": "button", "label": "Pick the apple", "style": "primary",
+      "enabled": true, "visible": true, "while_busy": false, "busy": false, "hint": "..." },
+    { "id": "toggle_4", "kind": "toggle", "label": "Slow motion", "value": false },
+    { "id": "text_1", "kind": "text", "label": "", "value": "Ready" } ] }
+```
+
+`kind` is `button`, `toggle` or `text`; another kind is refused with
+`not_supported`. Ids are 1–64 letters, digits, `_`, `.`, `:` or `-`. A panel
+holds up to 24 controls; labels are cut at 60 characters, text at 200.
+`style` is `primary`, `secondary` (the default) or `danger`. While the panel
+is `busy`, buttons without `while_busy` are greyed out; `busy` on a button
+marks the one whose action is running. Fields the browser does not know are
+ignored.
+
+A press in the tab is sent from the simulator to every controller in its
+room; the script that owns the panel acts on it, the others ignore it:
+
+```json
+{ "type": "ui_event", "panel": "panel_3f9a0c1d2e4b", "control": "toggle_4", "event": "change", "value": true }
+```
+
+`event` is `click` for a button and `change` (with the new `value`) for a
+toggle. The browser does not change a panel on its own: the script redraws it
+(a toggle's new state, a busy button) with its next `ui.set`.
+
+### Error codes
+
+| Code | Meaning |
+| --- | --- |
+| `bad_request`, `bad_params`, `bad_edit` | A field is missing, misspelt or out of range; the hint names the fields that exist |
+| `unknown_method` | This browser does not answer that method (reload the tab) |
+| `unknown_asset`, `unknown_environment` | Not in the catalogue; `details.suggestions` has close ids |
+| `unknown_ref`, `ambiguous_ref` | Nothing (or more than one thing) in the scene has that name |
+| `unknown_scene` | No saved scene by that name |
+| `no_space` | No free space where the item was asked to go |
+| `limit`, `too_many` | Over a batch or scene limit (`app.limits`), or more than four script panels |
+| `not_supported` | This browser cannot do it here (a control kind, depth without float render targets, an export) |
+| `scene_busy`, `not_ready` | The scene is loading or the simulator is starting; try again |
+| `unknown_robot`, `wrong_length`, `bad_command`, `rejected` | A command or action was refused |
+| `timeout` | The physics did not advance in time (a background tab runs at about one frame a second) |
+| `no_simulator`, `simulator_disconnected`, `too_many_requests` | Sent by the bridge |
+| `internal` | A Sim2Bot fault; the app's Log tab has the detail |

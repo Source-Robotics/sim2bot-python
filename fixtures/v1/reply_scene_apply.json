@@ -1,0 +1,22 @@
+{
+  "type": "reply",
+  "id": "5f2c1a9e0b7d4c3a",
+  "ok": true,
+  "result": {
+    "ok": true,
+    "dry_run": false,
+    "results": [
+      {
+        "op": "add", "type": "object", "key": "k1", "id": "obj_table_8f3a2c", "name": "table", "kind": "table",
+        "at": [0.55, 0, 0], "size": [0.6, 0.8, 0.4],
+        "pose": { "position": [0.55, 0, 0.2], "quat_xyzw": [0, 0, 0, 1] }
+      },
+      {
+        "op": "add", "type": "object", "key": "k2", "id": "obj_mesh_c71d09", "name": "", "kind": "apple",
+        "at": [0.55, 0, 0.4], "size": [0.075, 0.075, 0.072], "on": "obj_table_8f3a2c",
+        "pose": { "position": [0.55, 0, 0.436], "quat_xyzw": [0, 0, 0, 1] }
+      }
+    ],
+    "notes": []
+  }
+}

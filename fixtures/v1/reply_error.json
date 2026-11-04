@@ -1,0 +1,11 @@
+{
+  "type": "reply",
+  "id": "5f2c1a9e0b7d4c3a",
+  "ok": false,
+  "error": {
+    "code": "unknown_asset",
+    "message": "No object called \"aple\".",
+    "hint": "Did you mean \"apple\"? sim.catalog() lists them all.",
+    "details": { "edit": 1, "suggestions": ["apple"] }
+  }
+}

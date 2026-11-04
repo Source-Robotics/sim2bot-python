@@ -72,6 +72,33 @@ def build_parser() -> argparse.ArgumentParser:
     open_cmd.add_argument("--url", default=DEFAULT_APP_URL)
     open_cmd.set_defaults(func=run_open)
 
+    mcp = sub.add_parser(
+        "mcp",
+        help="run an MCP server so AI agents can build scenes",
+        description=(
+            "Serve the Model Context Protocol on stdin/stdout. Add `sim2bot mcp` as a "
+            "server in Claude, Cursor or another MCP client; its tools build and inspect "
+            "the scene in your open, signed-in Sim2Bot tab."
+        ),
+    )
+    mcp.add_argument("--url", default=None, help="bridge control URL (default: local bridge)")
+    mcp.add_argument("--room", default=os.environ.get("SIM2BOT_BRIDGE_ROOM"))
+    mcp.set_defaults(func=run_mcp)
+
+    from .benchmark import add_arguments as add_benchmark_arguments
+
+    benchmark = sub.add_parser(
+        "benchmark",
+        help="measure how closely a robot follows a streamed hand (teleop latency)",
+        description=(
+            "Stream a hand-like target to a robot's tool point from a panel in the Sim2Bot tab, "
+            "and report how far behind the arm follows, how far it trails, the telemetry rate, "
+            "and how long the tab held each command."
+        ),
+    )
+    add_benchmark_arguments(benchmark)
+    benchmark.set_defaults(func=run_benchmark)
+
     return parser
 
 
@@ -286,6 +313,19 @@ def _version() -> str:
         return importlib.metadata.version("sim2bot")
     except importlib.metadata.PackageNotFoundError:
         return "editable/local"
+
+
+def run_benchmark(args: argparse.Namespace) -> int:
+    from .benchmark import run_command
+    from .client import Sim
+
+    return run_command(args, Sim)
+
+
+def run_mcp(args: argparse.Namespace) -> int:
+    from .mcp import serve
+
+    return serve(url=args.url, room=args.room)
 
 
 if __name__ == "__main__":
