@@ -18,6 +18,16 @@ If `room` is omitted, the bridge uses the `default` room. The bridge relays
 commands only inside one room, and within that room sends controller commands to
 the newest connected simulator tab.
 
+## One simulator per room
+
+A room's simulator is its most recently connected tab. Commands and requests go
+to it, `describe` and the pushed `scene` describe it, and only its telemetry
+reaches the room's controllers, so a second tab in the room never mixes another
+simulation into the same robot index. A tab's re-announced `hello` (it sends one
+after every scene edit) does not make it the newest; reconnecting it does. When
+it disconnects, the newest remaining tab takes over and the room's controllers
+receive that tab's `scene`.
+
 ## Delivery
 
 The bridge sends each connection its messages from that connection's own queue,
@@ -109,7 +119,7 @@ fixture is right: it is the file both implementations are tested against.
 | `hello` | `role: "simulator" \| "controller"` | First message on any connection. A simulator's hello also carries `robots`, `cameras`, `devices` and, from browsers that answer requests, `app` (below) |
 | `describe` | — | Asks for the room's announced robots, cameras and room devices |
 | `keepalive` | — | UDP only: keeps a client that sends nothing else registered (see [Delivery](#delivery)). The bridge neither answers nor forwards it |
-| `scene` | *(reply)* `robots[]`, `cameras[]`, `devices[]`, `app?` | The bridge's answer to `describe`, served from its cached simulator hello. Also pushed to every controller in the room whenever the browser re-announces (a robot added or removed) |
+| `scene` | *(reply)* `robots[]`, `cameras[]`, `devices[]`, `app?` | The bridge's answer to `describe`, served from the last hello of the room's simulator (see [One simulator per room](#one-simulator-per-room)). Also pushed to every controller in the room when that tab re-announces (a robot added or removed) or a tab that has announced its robots takes over |
 | `bridge_status` | *(broadcast)* connected-controller count | Sent by the bridge; not something a controller sends |
 | `request` | `id`, `method`, `params` | A question the browser answers once; see [Requests and replies](#requests-and-replies) |
 | `reply` | `id`, `ok`, `result` or `error`, `parts?` | The answer, sent only to the controller that asked |

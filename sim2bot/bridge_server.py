@@ -28,7 +28,13 @@ app = FastAPI(title="Sim2Bot Simulated Robot Bridge")
 simulators: set[WebSocket] = set()
 controllers: set[WebSocket] = set()
 websocket_rooms: dict[WebSocket, str] = {}
+# A room's simulator is its most recently connected tab: commands, requests and
+# `describe` go to it, and only its telemetry reaches the room's controllers.
 latest_simulator_by_room: dict[str, WebSocket] = {}
+# When each simulator joined its room. The tab re-announces its hello after
+# every scene edit; that is not joining, and must not take the room over.
+simulator_joined: dict[WebSocket, int] = {}
+_join_counter = itertools.count(1)
 
 tcp_clients: dict[asyncio.StreamWriter, str] = {}
 udp_clients: dict[tuple[str, int], str] = {}
@@ -58,7 +64,8 @@ DEFAULT_ROOM = "default"
 MAX_ROOM_LENGTH = 80
 ROOM_CHARS = set(string.ascii_letters + string.digits + "._-")
 
-scene_by_room: dict[str, dict[str, Any]] = {}
+# What each simulator last announced; a room's scene is its current simulator's.
+scene_by_simulator: dict[WebSocket, dict[str, Any]] = {}
 
 # --- Requests and replies -----------------------------------------------------
 #
@@ -332,7 +339,10 @@ def websocket_room(websocket: WebSocket, fallback: str = DEFAULT_ROOM) -> str:
 
 
 def scene_message(room: str = DEFAULT_ROOM) -> dict:
-    scene = scene_by_room.get(room, {"robots": [], "cameras": [], "devices": []})
+    current = current_simulator(room)
+    scene = scene_by_simulator.get(current) if current is not None else None
+    if scene is None:
+        scene = {"robots": [], "cameras": [], "devices": []}
     message = {
         "type": "scene",
         "room": room,
@@ -586,37 +596,67 @@ def sockets_in_room(sockets: set[WebSocket], rooms: dict[WebSocket, str], room: 
     return {ws for ws in sockets if rooms.get(ws, DEFAULT_ROOM) == room}
 
 
-def simulator_targets(room: str) -> set[WebSocket]:
+def current_simulator(room: str) -> Optional[WebSocket]:
+    """The room's newest connected simulator, or None when it has none."""
     latest = latest_simulator_by_room.get(room)
     if latest in simulators and websocket_rooms.get(latest, DEFAULT_ROOM) == room:
-        return {latest}
-    return sockets_in_room(simulators, websocket_rooms, room)
+        return latest
+    return promote_latest_simulator(room)
+
+
+def simulator_targets(room: str) -> set[WebSocket]:
+    current = current_simulator(room)
+    return {current} if current is not None else set()
 
 
 def controller_targets(room: str) -> set[WebSocket]:
     return sockets_in_room(controllers, websocket_rooms, room)
 
 
-def register_websocket(websocket: WebSocket, role: str, room: str) -> None:
+def register_websocket(websocket: WebSocket, role: str, room: str) -> bool:
+    """Record a connection's role and room. True when it became the room's simulator."""
     old_room = websocket_rooms.get(websocket)
+    already_here = role == "simulator" and websocket in simulators and old_room == room
     simulators.discard(websocket)
     controllers.discard(websocket)
     websocket_rooms[websocket] = room
+    joined = False
     if role == "simulator":
         simulators.add(websocket)
-        latest_simulator_by_room[room] = websocket
+        if not already_here:
+            # A tab that has just connected (or moved here) is the newest. A
+            # re-announcement is not: a tab edited later does not take the room
+            # from one connected later.
+            simulator_joined[websocket] = next(_join_counter)
+            latest_simulator_by_room[room] = websocket
+            joined = True
     else:
         controllers.add(websocket)
-    if old_room and old_room != room and latest_simulator_by_room.get(old_room) is websocket:
-        promote_latest_simulator(old_room)
+        simulator_joined.pop(websocket, None)
+        scene_by_simulator.pop(websocket, None)
+    if old_room is not None and not already_here and latest_simulator_by_room.get(old_room) is websocket:
+        if old_room != room or role != "simulator":
+            if promote_latest_simulator(old_room) is not None:
+                push_scene(old_room)
+    return joined
 
 
-def promote_latest_simulator(room: str) -> None:
-    for ws in list(simulators):
-        if websocket_rooms.get(ws, DEFAULT_ROOM) == room:
-            latest_simulator_by_room[room] = ws
-            return
-    latest_simulator_by_room.pop(room, None)
+def promote_latest_simulator(room: str) -> Optional[WebSocket]:
+    """Hand the room to its newest remaining simulator; return it."""
+    remaining = [ws for ws in simulators if websocket_rooms.get(ws, DEFAULT_ROOM) == room]
+    if not remaining:
+        latest_simulator_by_room.pop(room, None)
+        return None
+    newest = max(remaining, key=lambda ws: simulator_joined.get(ws, 0))
+    latest_simulator_by_room[room] = newest
+    return newest
+
+
+def push_scene(room: str) -> None:
+    """Tell the room's controllers what its current simulator announced."""
+    current = current_simulator(room)
+    if current is not None and current in scene_by_simulator:
+        broadcast(controller_targets(room), scene_message(room))
 
 
 def without_id(message: dict) -> dict:
@@ -696,13 +736,15 @@ def forget_websocket(websocket: WebSocket, room: str) -> None:
     was_simulator = websocket in simulators
     simulators.discard(websocket)
     controllers.discard(websocket)
+    simulator_joined.pop(websocket, None)
+    scene_by_simulator.pop(websocket, None)
     forget_owner(websocket)
     if was_simulator:
         fail_requests_of_simulator(websocket)
     if latest_simulator_by_room.get(room) is websocket:
-        promote_latest_simulator(room)
-    if not sockets_in_room(simulators, websocket_rooms, room):
-        scene_by_room.pop(room, None)
+        # The next newest tab takes over; its controllers hear what it has.
+        if promote_latest_simulator(room) is not None:
+            push_scene(room)
     broadcast_status(room)
 
 
@@ -733,9 +775,10 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 role = "simulator" if message.get("role") == "simulator" else "controller"
                 old_room = room
                 room = message_room(message, room)
-                register_websocket(websocket, role, room)
-                if role == "simulator" and message.get("robots"):
-                    scene_by_room[room] = {
+                joined = register_websocket(websocket, role, room)
+                announced = role == "simulator" and bool(message.get("robots"))
+                if announced:
+                    scene_by_simulator[websocket] = {
                         "robots": message.get("robots") or [],
                         "cameras": message.get("cameras") or [],
                         "devices": message.get("devices") or [],
@@ -744,10 +787,12 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 if old_room != room:
                     broadcast_status(old_room)
                 broadcast_status(room)
-                if role == "simulator" and message.get("robots"):
+                if (joined or announced) and current_simulator(room) is websocket:
                     # The browser re-announces after every scene change; pass
-                    # it on so a controller's robot list is never stale.
-                    broadcast(controller_targets(room), scene_message(room))
+                    # it on so a controller's robot list is never stale. An
+                    # older tab's announcement describes a scene commands do
+                    # not reach, so it is kept until that tab takes over.
+                    push_scene(room)
                 continue
 
             if msg_type == "describe":
@@ -768,8 +813,11 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             elif role == "controller" and msg_type in COMMAND_TYPES:
                 broadcast(simulator_targets(message_room(message, room)), without_id(message))
             elif role == "simulator" and msg_type == "telemetry":
-                broadcast(controller_targets(room), message)
-                forward_telemetry_to_raw(message, room)
+                # Only the room's current tab: two tabs would otherwise give
+                # one robot index two different simulations, packet by packet.
+                if current_simulator(room) is websocket:
+                    broadcast(controller_targets(room), message)
+                    forward_telemetry_to_raw(message, room)
             elif role == "simulator" and msg_type in ("reply", "reply_part"):
                 route_simulator_reply(message, websocket)
             elif role == "simulator" and msg_type == "ui_event":

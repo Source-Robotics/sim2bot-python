@@ -231,6 +231,95 @@ def test_default_room_uses_newest_simulator(bridge):
             recv_json(old_sim, "joint_position", timeout=0.3)
 
 
+def robots_named(name):
+    return [{"index": 0, "id": name, "name": name, "dof": 7}]
+
+
+def telemetry_ids(conn, timeout=0.5):
+    """Every telemetry robot id that arrives within `timeout`."""
+    ids = []
+    deadline = time.time() + timeout
+    while True:
+        try:
+            ids.append(recv_json(conn, "telemetry", timeout=max(0.05, deadline - time.time()))["id"])
+        except AssertionError:
+            return ids
+
+
+def test_reannouncing_does_not_take_the_room_from_a_newer_tab(bridge):
+    """The browser re-sends its hello after every scene edit; that is not connecting."""
+    with ws(bridge) as old_sim, ws(bridge) as new_sim, ws(bridge) as ctrl:
+        hello_sim(old_sim, robots=robots_named("old"), room="b7-reannounce")
+        hello_sim(new_sim, robots=robots_named("new"), room="b7-reannounce")
+        hello_controller(ctrl, room="b7-reannounce")
+        wait_for_status(new_sim, controllers=1)
+
+        hello_sim(old_sim, robots=robots_named("old-edited"), room="b7-reannounce")
+        # Its scene is not pushed: commands do not reach it.
+        with pytest.raises(AssertionError):
+            recv_json(ctrl, "scene", timeout=0.3)
+
+        ctrl.send(json.dumps({"type": "joint_position", "q": [0.5] * 7}))
+        assert recv_json(new_sim, "joint_position")["q"][0] == 0.5
+        with pytest.raises(AssertionError):
+            recv_json(old_sim, "joint_position", timeout=0.3)
+        ctrl.send(json.dumps({"type": "describe"}))
+        assert recv_json(ctrl, "scene")["robots"][0]["id"] == "new"
+
+        # The current tab's own re-announcement still reaches the controllers.
+        hello_sim(new_sim, robots=robots_named("new-edited"), room="b7-reannounce")
+        assert recv_json(ctrl, "scene")["robots"][0]["id"] == "new-edited"
+
+
+def test_only_the_current_tab_telemetry_reaches_controllers(bridge):
+    with ws(bridge) as old_sim, ws(bridge) as new_sim, ws(bridge) as ctrl:
+        hello_sim(old_sim, robots=robots_named("old"), room="b7-telemetry")
+        hello_sim(new_sim, robots=robots_named("new"), room="b7-telemetry")
+        hello_controller(ctrl, room="b7-telemetry")
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.settimeout(0.5)
+        try:
+            udp.sendto(json.dumps({"type": "describe", "room": "b7-telemetry"}).encode(), ("127.0.0.1", bridge["udp"]))
+            assert json.loads(udp.recvfrom(65535)[0])["robots"][0]["id"] == "new"
+            wait_for_status(new_sim, controllers=2)
+
+            for _ in range(3):
+                old_sim.send(json.dumps({"type": "telemetry", "robot": 0, "id": "old", "q": [1.0]}))
+                new_sim.send(json.dumps({"type": "telemetry", "robot": 0, "id": "new", "q": [2.0]}))
+            ids = telemetry_ids(ctrl)
+            assert ids and set(ids) == {"new"}
+            udp_ids = []
+            with pytest.raises(socket.timeout):
+                while True:
+                    udp_ids.append(json.loads(udp.recvfrom(65535)[0])["id"])
+            assert udp_ids and set(udp_ids) == {"new"}
+        finally:
+            udp.close()
+
+
+def test_when_the_newest_tab_leaves_the_next_newest_takes_over(bridge):
+    with ws(bridge) as first, ws(bridge) as second, ws(bridge) as ctrl:
+        hello_sim(first, robots=robots_named("first"), room="b7-leave")
+        hello_sim(second, robots=robots_named("second"), room="b7-leave")
+        third = ws(bridge)
+        hello_sim(third, robots=robots_named("third"), room="b7-leave")
+        hello_controller(ctrl, room="b7-leave")
+        wait_for_status(third, controllers=1)
+        hello_sim(first, robots=robots_named("first"), room="b7-leave")  # edited last
+        third.close()
+
+        # The controller hears the new current tab's scene...
+        assert recv_json(ctrl, "scene")["robots"][0]["id"] == "second"
+        # ...gets its telemetry only, and its commands go there.
+        first.send(json.dumps({"type": "telemetry", "robot": 0, "id": "first", "q": [1.0]}))
+        second.send(json.dumps({"type": "telemetry", "robot": 0, "id": "second", "q": [2.0]}))
+        assert set(telemetry_ids(ctrl)) == {"second"}
+        ctrl.send(json.dumps({"type": "stop"}))
+        recv_json(second, "stop")
+        with pytest.raises(AssertionError):
+            recv_json(first, "stop", timeout=0.3)
+
+
 def test_tcp_describe_command_telemetry(bridge):
     with ws(bridge) as sim:
         hello_sim(sim)

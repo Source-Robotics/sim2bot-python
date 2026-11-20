@@ -139,6 +139,14 @@ everything from 0.1 keeps working with older tabs.
   reads telemetry stays registered. A UDP script from 0.1 that sends nothing
   for 30 s stops receiving telemetry until it sends again; bridges from 0.1
   ignore the keepalive.
+- Two Sim2Bot tabs in one room (a duplicate tab, or local and staging both on
+  the default room): controllers heard both tabs' telemetry, so `state()`
+  alternated between two simulations under one robot index, and every scene
+  edit in either tab made it the command target. The room's simulator is now
+  its most recently connected tab: commands, requests, `describe` and
+  telemetry all use that tab alone, a re-announcement does not take the room
+  over, and when the tab leaves the next newest takes over and controllers
+  receive its `scene`.
 
 ## [0.1.0] — 2026-09-16
 
