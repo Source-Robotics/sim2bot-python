@@ -28,7 +28,8 @@ CLIENT_SOURCE = Path(__file__).resolve().parents[1] / "sim2bot" / "client.py"
 
 # Message types the SDK sends that deliberately have no fixture: they carry no
 # payload beyond the type itself and a room, so an example would pin nothing.
-TYPES_WITHOUT_FIXTURE = {"describe"}
+# Both are handled by the bridge and never reach the browser.
+TYPES_WITHOUT_FIXTURE = {"describe", "keepalive"}
 
 Q_START = [0, -0.45, 0, -2.2, 0, 1.75, 0.8]
 Q_END = [0.2, -0.35, 0.15, -2, 0.1, 1.5, 0.6]

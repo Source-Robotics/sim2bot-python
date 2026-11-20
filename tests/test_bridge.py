@@ -5,15 +5,21 @@ real clients — a fake "simulator" + a "controller" over each transport — so 
 cover the actual relay, not a mock. Coverage: WebSocket describe/command/telemetry
 relay, the bridge_status broadcast, raw TCP, raw UDP, the binary /video relay, and
 the scene-cache lifecycle (cached on hello, cleared when the last simulator goes).
+Also what a slow or silent controller costs everyone else (nothing), and the
+relay's per-connection outbox on its own, in-process.
 
 Run from the repository root:  pytest
 """
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import contextlib
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -30,33 +36,46 @@ UDP_PORT = 8797
 ROBOTS = [{"index": 0, "id": "franka_primary", "name": "Franka", "dof": 7}]
 
 
-@pytest.fixture(scope="session")
-def bridge():
-    """Start the real bridge on test ports for the whole session."""
-    env = {**os.environ, "BRIDGE_TCP_PORT": str(TCP_PORT), "BRIDGE_UDP_PORT": str(UDP_PORT)}
+@contextlib.contextmanager
+def running_bridge(ws_port, tcp_port, udp_port, **env_extra):
+    env = {**os.environ, "BRIDGE_TCP_PORT": str(tcp_port), "BRIDGE_UDP_PORT": str(udp_port), **env_extra}
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "sim2bot.bridge_server:app",
-         "--host", "127.0.0.1", "--port", str(WS_PORT), "--log-level", "warning"],
+         "--host", "127.0.0.1", "--port", str(ws_port), "--log-level", "warning"],
         env=env,
     )
     try:
         deadline = time.time() + 15
         while time.time() < deadline:
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{WS_PORT}/health", timeout=0.5) as r:
+                with urllib.request.urlopen(f"http://127.0.0.1:{ws_port}/health", timeout=0.5) as r:
                     if r.status == 200:
                         break
             except Exception:
                 time.sleep(0.2)
         else:
             raise RuntimeError("bridge did not become healthy in time")
-        yield {"ws": WS_PORT, "tcp": TCP_PORT, "udp": UDP_PORT}
+        yield {"ws": ws_port, "tcp": tcp_port, "udp": udp_port}
     finally:
         proc.terminate()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+
+@pytest.fixture(scope="session")
+def bridge():
+    """Start the real bridge on test ports for the whole session."""
+    with running_bridge(WS_PORT, TCP_PORT, UDP_PORT) as ports:
+        yield ports
+
+
+@pytest.fixture(scope="session")
+def quick_udp_bridge():
+    """A second bridge that forgets a silent UDP client after one second."""
+    with running_bridge(8798, 8799, 8800, BRIDGE_UDP_CLIENT_TIMEOUT="1.0") as ports:
+        yield ports
 
 
 # --- helpers ------------------------------------------------------------------
@@ -451,3 +470,288 @@ def test_ui_events_reach_the_controllers_in_the_room(bridge):
         assert event["control"] == "c1" and event["panel"] == "panel_1"
         with pytest.raises(AssertionError):
             recv_json(elsewhere, "ui_event", timeout=0.3)
+
+
+# --- slow and silent controllers (drop, don't queue) -----------------------------
+
+
+def raw_ws(bridge, path="/ws"):
+    """A WebSocket controller that never reads: a plain socket with a tiny receive
+    buffer, past the handshake. Whatever the relay sends it piles up in the relay."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    sock.settimeout(3)
+    sock.connect(("127.0.0.1", bridge["ws"]))
+    key = base64.b64encode(os.urandom(16)).decode()
+    sock.sendall(
+        f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{bridge['ws']}\r\nUpgrade: websocket\r\n"
+        f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode()
+    )
+    response = b""
+    while b"\r\n\r\n" not in response:
+        response += sock.recv(1)
+    assert b" 101 " in response.split(b"\r\n")[0], response
+    return sock
+
+
+def ws_text_frame(text):
+    data = text.encode()
+    mask = os.urandom(4)
+    if len(data) < 126:
+        head = bytes([0x81, 0x80 | len(data)])
+    else:
+        head = bytes([0x81, 0x80 | 126]) + struct.pack("!H", len(data))
+    return head + mask + bytes(byte ^ mask[i % 4] for i, byte in enumerate(data))
+
+
+def wait_for_status(conn, controllers, timeout=5.0):
+    """Read until a bridge_status reports this many controllers in the room."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        status = recv_json(conn, "bridge_status", timeout=max(0.05, deadline - time.time()))
+        if status["controllers"] == controllers:
+            return status
+    raise AssertionError(f"no bridge_status with {controllers} controllers")
+
+
+def read_until_seq(conn, seq, timeout=10.0):
+    """Read telemetry until packet `seq` arrives; return the seqs seen on the way."""
+    seen = []
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        msg = recv_json(conn, "telemetry", timeout=max(0.05, deadline - time.time()))
+        seen.append(msg["seq"])
+        if msg["seq"] == seq:
+            return seen
+    raise AssertionError(f"telemetry {seq} never arrived (last {seen[-1:]})")
+
+
+def flood_telemetry(sim, count, size, robot=0):
+    pad = "x" * size
+    for seq in range(count):
+        sim.send(json.dumps({"type": "telemetry", "robot": robot, "seq": seq, "pad": pad}))
+
+
+def test_ws_controller_that_stops_reading_does_not_hold_up_others(bridge):
+    """One stalled controller once stopped the simulator's receive loop for all."""
+    stuck = raw_ws(bridge)
+    try:
+        with ws(bridge) as sim, ws(bridge) as ctrl:
+            hello_sim_app(sim, room="slow-ws")
+            stuck.sendall(ws_text_frame(json.dumps({"type": "hello", "role": "controller", "room": "slow-ws"})))
+            hello_controller(ctrl, room="slow-ws")
+            wait_for_status(sim, controllers=2)
+
+            flood_telemetry(sim, count=4000, size=2000)  # 8 MB, far past any socket buffer
+            seen = read_until_seq(ctrl, 3999)
+            assert seen == sorted(seen), "telemetry arrived out of order"
+
+            # Requests and replies still flow for the controller that reads.
+            ctrl.send(json.dumps({"type": "request", "id": "after", "method": "scene.get", "params": {}}))
+            relay_id = recv_json(sim, "request", timeout=5)["id"]
+            sim.send(json.dumps({"type": "reply", "id": relay_id, "ok": True, "result": {"late": False}}))
+            assert recv_json(ctrl, "reply", timeout=5)["result"] == {"late": False}
+    finally:
+        stuck.close()
+
+
+def test_tcp_controller_that_stops_reading_gets_the_newest_not_a_backlog(bridge):
+    """A write-only TCP client once had every packet buffered in relay memory."""
+    sent_bytes = 5000 * 4000
+    with ws(bridge) as sim, ws(bridge) as ctrl:
+        hello_sim_app(sim, room="slow-tcp")
+        hello_controller(ctrl, room="slow-tcp")
+        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        tcp.settimeout(5)
+        tcp.connect(("127.0.0.1", bridge["tcp"]))
+        reader = tcp.makefile("rb")
+        try:
+            tcp.sendall(json.dumps({"type": "describe", "room": "slow-tcp"}).encode() + b"\n")
+            assert recv_line_json(reader)["type"] == "scene"
+            wait_for_status(sim, controllers=2)
+
+            flood_telemetry(sim, count=5000, size=4000)  # 20 MB the TCP client does not read
+            read_until_seq(ctrl, 4999)
+
+            # Now read: what was waiting is bounded by the socket buffers, not
+            # the flood, and it ends with the newest packet.
+            got_bytes, last = 0, None
+            while last != 4999:
+                line = reader.readline()
+                assert line, "TCP connection closed"
+                got_bytes += len(line)
+                message = json.loads(line)
+                if message.get("type") == "telemetry":
+                    assert last is None or message["seq"] > last
+                    last = message["seq"]
+            assert got_bytes < sent_bytes * 0.4, f"read {got_bytes} of {sent_bytes} bytes: a backlog"
+        finally:
+            reader.close()
+            tcp.close()
+
+
+def make_frame(camera, sequence, size):
+    header = struct.pack("<BBHIdHH", 1, 0, 1, sequence, 0.0, 4, 4)
+    camera_id = camera.encode()
+    return header + bytes([len(camera_id)]) + camera_id + bytes(size)
+
+
+def test_video_controller_that_stops_reading_does_not_hold_up_others(bridge):
+    stuck = raw_ws(bridge, "/video")
+    try:
+        with ws(bridge, "/video") as simv, ws_connect(
+            f"ws://127.0.0.1:{bridge['ws']}/video", max_size=None
+        ) as ctrlv:
+            stuck.sendall(ws_text_frame(json.dumps({"type": "hello", "role": "controller-video", "room": "slow-video"})))
+            simv.send(json.dumps({"type": "hello", "role": "simulator-video", "room": "slow-video"}))
+            ctrlv.send(json.dumps({"type": "hello", "role": "controller-video", "room": "slow-video"}))
+            # The /video socket has no status message: a frame reaching the
+            # reading controller shows the hellos were handled.
+            deadline = time.time() + 5
+            while True:
+                simv.send(make_frame("model:0", 0, 16))
+                try:
+                    ctrlv.recv(timeout=0.2)
+                    break
+                except TimeoutError:
+                    assert time.time() < deadline, "video controller never registered"
+
+            last = 1500
+            for sequence in range(1, last + 1):
+                simv.send(make_frame("model:0", sequence, 32 * 1024))  # 48 MB in all
+            deadline = time.time() + 15
+            newest = 0
+            while newest != last:
+                frame = ctrlv.recv(timeout=max(0.05, deadline - time.time()))
+                newest = struct.unpack_from("<I", frame, 4)[0]
+    finally:
+        stuck.close()
+
+
+def test_silent_udp_client_is_forgotten(quick_udp_bridge):
+    with ws(quick_udp_bridge) as sim:
+        hello_sim_app(sim, room="udp-quiet")
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.settimeout(2)
+        addr = ("127.0.0.1", quick_udp_bridge["udp"])
+        try:
+            udp.sendto(json.dumps({"type": "describe", "room": "udp-quiet"}).encode(), addr)
+            assert json.loads(udp.recvfrom(65535)[0])["type"] == "scene"
+            wait_for_status(sim, controllers=1)
+            sim.send(json.dumps({"type": "telemetry", "robot": 0, "seq": 1}))
+            assert json.loads(udp.recvfrom(65535)[0])["seq"] == 1
+
+            # Silent for longer than the bridge's 1 s timeout: forgotten, and the
+            # controller count says so.
+            wait_for_status(sim, controllers=0, timeout=5)
+            sim.send(json.dumps({"type": "telemetry", "robot": 0, "seq": 2}))
+            udp.settimeout(0.5)
+            with pytest.raises(socket.timeout):
+                udp.recvfrom(65535)
+
+            # Any datagram brings it back.
+            udp.sendto(json.dumps({"type": "keepalive", "room": "udp-quiet"}).encode(), addr)
+            wait_for_status(sim, controllers=1)
+            sim.send(json.dumps({"type": "telemetry", "robot": 0, "seq": 3}))
+            udp.settimeout(2)
+            assert json.loads(udp.recvfrom(65535)[0])["seq"] == 3
+        finally:
+            udp.close()
+
+
+def test_sdk_udp_client_keeps_itself_registered(quick_udp_bridge, monkeypatch):
+    """A UDP script that only reads telemetry must not be forgotten."""
+    from sim2bot import Sim
+    import sim2bot.client
+
+    monkeypatch.setattr(sim2bot.client, "_UDP_KEEPALIVE_S", 0.25)
+    with ws(quick_udp_bridge) as sim_ws:
+        hello_sim_app(sim_ws, room="udp-keep")
+        with Sim(url=f"ws://127.0.0.1:{quick_udp_bridge['ws']}/ws", transport="udp",
+                 udp_port=quick_udp_bridge["udp"], room="udp-keep") as client:
+            wait_for_status(sim_ws, controllers=1)
+            time.sleep(3.0)  # three timeouts without a command
+            sim_ws.send(json.dumps({"type": "telemetry", "robot": 0, "id": "franka_primary", "q": [0.25]}))
+            deadline = time.time() + 3
+            while client.state(0) is None or client.state(0).q != [0.25]:
+                assert time.time() < deadline, "telemetry stopped reaching the UDP client"
+                time.sleep(0.05)
+
+
+# --- the outbox, in-process --------------------------------------------------------
+
+
+def run_outbox(scenario):
+    """Run `scenario(Outbox, sent, gate)` against an outbox whose sends wait on `gate`."""
+    from sim2bot import bridge_server
+
+    async def main():
+        sent = []
+        gate = asyncio.Event()
+        overflow = []
+
+        async def send(payload):
+            await gate.wait()
+            sent.append(payload)
+
+        box = bridge_server.Outbox(send, overflow.append)
+        try:
+            return await scenario(box, sent, gate, overflow)
+        finally:
+            box.close()
+
+    return asyncio.run(main())
+
+
+async def settle():
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+def test_outbox_keeps_only_the_newest_few_packets_per_robot():
+    from sim2bot.bridge_server import TELEMETRY_DEPTH as depth
+
+    async def scenario(box, sent, gate, overflow):
+        box.put("t0:start", (("telemetry", 0), depth))
+        await settle()  # the sender has taken it and is stuck sending it
+        for seq in range(1000):
+            for robot in (0, 1):
+                box.put(f"t{robot}:{seq}", (("telemetry", robot), depth))
+        assert len(box) == 2 * depth  # however many arrived
+        gate.set()
+        await settle()
+        return sent
+
+    newest = [f"t{robot}:{seq}" for seq in range(1000 - depth, 1000) for robot in (0, 1)]
+    assert run_outbox(scenario) == ["t0:start"] + newest
+
+
+def test_outbox_never_drops_replies_and_keeps_arrival_order():
+    async def scenario(box, sent, gate, overflow):
+        box.put("reply-1")
+        box.put("scene-a", (("scene",), 1))
+        box.put("reply-2")
+        box.put("scene-b", (("scene",), 1))  # pushes a out, after reply-2
+        box.put("reply-3")
+        gate.set()
+        await settle()
+        return sent
+
+    assert run_outbox(scenario) == ["reply-1", "reply-2", "scene-b", "reply-3"]
+
+
+def test_outbox_disconnects_a_reader_that_lets_replies_pile_up(monkeypatch):
+    from sim2bot import bridge_server
+
+    monkeypatch.setattr(bridge_server, "MAX_BACKLOG_BYTES", 1000)
+
+    async def scenario(box, sent, gate, overflow):
+        accepted = [box.put("r" * 100) for _ in range(12)]
+        await settle()
+        return accepted, box.closed, overflow, box.put("late")
+
+    accepted, closed, overflow, late = run_outbox(scenario)
+    assert accepted[:10] == [True] * 10 and accepted[-1] is False
+    assert closed and late is False
+    assert len(overflow) == 1 and "waiting to be read" in overflow[0]

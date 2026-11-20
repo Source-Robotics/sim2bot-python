@@ -122,6 +122,24 @@ everything from 0.1 keeps working with older tabs.
   ignored by the browser. A joint target outside the limits or of the wrong
   length raises `CommandRejected` before it is sent.
 
+### Fixed
+
+- One controller no longer holds up the others. The bridge sends each
+  connection its messages from that connection's own queue, and a client that
+  falls behind loses old telemetry and camera frames instead of the bridge
+  queuing them. A WebSocket controller that stopped reading used to stop
+  telemetry and replies for every controller in its room, and a TCP client that
+  never read had every packet buffered in the bridge's memory. Replies and
+  events are never dropped: a client that leaves more than 64 MiB of them
+  unread is disconnected with the reason. See *Delivery* in `docs/protocol.md`.
+- The bridge forgets a UDP client after 30 s without a datagram
+  (`BRIDGE_UDP_CLIENT_TIMEOUT`), so its controller count comes back down when a
+  script exits; it used to keep every address it had ever heard from.
+  `Sim(transport="udp")` sends a `keepalive` every 5 s, so a script that only
+  reads telemetry stays registered. A UDP script from 0.1 that sends nothing
+  for 30 s stops receiving telemetry until it sends again; bridges from 0.1
+  ignore the keepalive.
+
 ## [0.1.0] — 2026-09-16
 
 First public release: the client, the local bridge and the protocol fixtures,

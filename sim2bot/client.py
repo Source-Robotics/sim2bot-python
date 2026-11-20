@@ -73,6 +73,12 @@ _CODEC_BY_NAME = {"jpeg": _CODEC_JPEG, "h264": _CODEC_H264, "raw": _CODEC_RAW}
 # is a few seconds — see CameraStreamManager).
 _RENEW_INTERVAL_S = 1.0
 
+# With transport="udp" the bridge knows this client only by the datagrams it
+# sends, and forgets an address after 30 s of silence. A script that only reads
+# telemetry sends nothing, so the client says it is still there. Bridges older
+# than the keepalive ignore it.
+_UDP_KEEPALIVE_S = 5.0
+
 
 @dataclass
 class RobotInfo:
@@ -842,6 +848,7 @@ class Sim:
             # back to this socket (the bridge replies to the sender address).
             self._send({"type": "describe"})
             self._spawn(self._control_reader_udp, name="sim2bot-control-udp")
+            self._spawn(self._udp_keepalive_loop, name="sim2bot-udp-keepalive")
         else:
             self._conn = conn = self._open_control_ws()
             self._spawn(lambda: self._control_reader_ws(conn), name="sim2bot-control")
@@ -1022,6 +1029,13 @@ class Sim:
                 continue
             if isinstance(message, dict):
                 self._handle_control_message(message)
+
+    def _udp_keepalive_loop(self) -> None:
+        while not self._stop.wait(_UDP_KEEPALIVE_S):
+            try:
+                self._send({"type": "keepalive"})
+            except Exception:
+                return
 
     # -- requests ------------------------------------------------------------
 

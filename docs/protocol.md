@@ -18,6 +18,28 @@ If `room` is omitted, the bridge uses the `default` room. The bridge relays
 commands only inside one room, and within that room sends controller commands to
 the newest connected simulator tab.
 
+## Delivery
+
+The bridge sends each connection its messages from that connection's own queue,
+so a client that reads slowly, or not at all, delays only itself.
+
+- Live data keeps only its newest values. A client that falls behind loses old
+  `telemetry` packets (the newest 8 per robot wait for it), old camera frames
+  (the newest per camera waits) and superseded `scene` and `bridge_status`
+  messages: never a newer one, and never out of order. A dropped packet's
+  `samples` go with it.
+- Everything else (replies and their parts, `ui_event`, errors, and the commands
+  and requests sent to a tab) is delivered in order and never dropped. A
+  connection that leaves more than 64 MiB of it unread is closed instead: a
+  WebSocket with code 1008 and the reason, a TCP client after a last
+  `{"type": "error", "error": "too_slow", "message": "..."}` line.
+- UDP has no connection. The bridge sends telemetry to an address that has sent
+  it a datagram in the last 30 seconds (`BRIDGE_UDP_CLIENT_TIMEOUT` on the
+  bridge), and drops telemetry rather than queue it when its own socket is
+  backed up. A UDP client that only listens sends `keepalive` every few
+  seconds; the SDK sends one every 5 s. Any datagram counts, and a forgotten
+  address is back with its next one.
+
 ## Camera identity is independent of robot identity
 
 Robot commands and telemetry use the optional `robot` index. Camera streaming
@@ -86,6 +108,7 @@ fixture is right: it is the file both implementations are tested against.
 | --- | --- | --- |
 | `hello` | `role: "simulator" \| "controller"` | First message on any connection. A simulator's hello also carries `robots`, `cameras`, `devices` and, from browsers that answer requests, `app` (below) |
 | `describe` | — | Asks for the room's announced robots, cameras and room devices |
+| `keepalive` | — | UDP only: keeps a client that sends nothing else registered (see [Delivery](#delivery)). The bridge neither answers nor forwards it |
 | `scene` | *(reply)* `robots[]`, `cameras[]`, `devices[]`, `app?` | The bridge's answer to `describe`, served from its cached simulator hello. Also pushed to every controller in the room whenever the browser re-announces (a robot added or removed) |
 | `bridge_status` | *(broadcast)* connected-controller count | Sent by the bridge; not something a controller sends |
 | `request` | `id`, `method`, `params` | A question the browser answers once; see [Requests and replies](#requests-and-replies) |
