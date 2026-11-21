@@ -930,43 +930,52 @@ async def handle_tcp_client(
 ) -> None:
     peer = writer.get_extra_info("peername")
     peer_host = peer[0] if isinstance(peer, tuple) and peer else None
+
+    def register(room: str) -> None:
+        # Only an authorized connection is a controller: it receives the
+        # room's telemetry and counts in bridge_status.
+        outboxes[writer] = Outbox(tcp_sender(writer), lambda reason: tcp_fell_behind(writer, reason))
+        tcp_clients[writer] = room
+        broadcast_status(room)
+
+    # Same-device clients are authorized on connect. Any other must carry the
+    # bridge token in its first message, and gets nothing until it has.
     authorized = is_loopback_host(peer_host)
-    outboxes[writer] = Outbox(tcp_sender(writer), lambda reason: tcp_fell_behind(writer, reason))
-    tcp_clients[writer] = DEFAULT_ROOM
-    broadcast_status(DEFAULT_ROOM)
+    if authorized:
+        register(DEFAULT_ROOM)
     try:
         while True:
             line = await reader.readline()
-            if not line or writer not in tcp_clients:
+            if not line or (authorized and writer not in tcp_clients):
                 break
             try:
                 message = json.loads(line.decode())
             except (ValueError, UnicodeDecodeError):
                 continue
-            if isinstance(message, dict):
-                old_room = tcp_clients.get(writer, DEFAULT_ROOM)
-                room = message_room(message, old_room)
-                if room != old_room:
-                    tcp_clients[writer] = room
-                    broadcast_status(old_room)
-                    broadcast_status(room)
-                if not authorized:
-                    authorized = token_matches(message_token(message))
-                    if not authorized:
-                        # Stop the sender first: one writer drains at a time.
-                        forget_tcp_client(writer)
-                        writer.write(b'{"type":"error","error":"unauthorized"}\n')
-                        await writer.drain()
-                        break
-                message = sanitize_message(message)
-                if message.get("type") == "describe":
-                    send_to(writer, scene_message(room))
-                elif message.get("type") == "request" or (
-                    message.get("type") in COMMAND_TYPES and valid_request_id(message.get("id"))
-                ):
-                    route_controller_request(message, room, writer)
-                else:
-                    forward_to_simulators(message, room)
+            if not isinstance(message, dict):
+                continue
+            if not authorized:
+                if not token_matches(message_token(message)):
+                    writer.write(b'{"type":"error","error":"unauthorized"}\n')
+                    await writer.drain()
+                    break
+                authorized = True
+                register(message_room(message, DEFAULT_ROOM))
+            old_room = tcp_clients.get(writer, DEFAULT_ROOM)
+            room = message_room(message, old_room)
+            if room != old_room:
+                tcp_clients[writer] = room
+                broadcast_status(old_room)
+                broadcast_status(room)
+            message = sanitize_message(message)
+            if message.get("type") == "describe":
+                send_to(writer, scene_message(room))
+            elif message.get("type") == "request" or (
+                message.get("type") in COMMAND_TYPES and valid_request_id(message.get("id"))
+            ):
+                route_controller_request(message, room, writer)
+            else:
+                forward_to_simulators(message, room)
     except (ConnectionError, asyncio.IncompleteReadError):
         pass
     finally:

@@ -844,3 +844,81 @@ def test_outbox_disconnects_a_reader_that_lets_replies_pile_up(monkeypatch):
     assert accepted[:10] == [True] * 10 and accepted[-1] is False
     assert closed and late is False
     assert len(overflow) == 1 and "waiting to be read" in overflow[0]
+
+
+# --- raw TCP from another machine, in-process (review B15) -------------------------
+
+
+def run_lan_tcp(monkeypatch, scenario):
+    """Run `scenario(reader, writer, bridge_server)` against a TCP client the bridge
+    treats as another machine's, on a bridge whose token is "secret"."""
+    from sim2bot import bridge_server
+
+    monkeypatch.setenv("SIM2BOT_BRIDGE_TOKEN", "secret")
+    monkeypatch.setattr(bridge_server, "is_loopback_host", lambda host: False)
+
+    async def main():
+        server = await asyncio.start_server(bridge_server.handle_tcp_client, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            return await scenario(reader, writer, bridge_server)
+        finally:
+            writer.close()
+            for _ in range(200):  # the handler forgets the connection on its way out
+                if not bridge_server.tcp_clients and not bridge_server.outboxes:
+                    break
+                await asyncio.sleep(0.01)
+            server.close()
+            await server.wait_closed()
+
+    return asyncio.run(main())
+
+
+async def next_line(reader, timeout=1.0):
+    try:
+        return await asyncio.wait_for(reader.readline(), timeout)
+    except asyncio.TimeoutError:
+        return None
+
+
+def test_lan_tcp_client_gets_no_telemetry_before_it_shows_the_token(monkeypatch):
+    """It used to be registered on connect, and heard its room until its first line."""
+
+    async def scenario(reader, writer, bridge_server):
+        await settle()
+        before = (dict(bridge_server.tcp_clients), next_line(reader, 0.3))
+        bridge_server.forward_telemetry_to_raw({"type": "telemetry", "robot": 0, "q": [0.1]}, "default")
+        heard_before = await before[1]
+
+        writer.write(json.dumps({"type": "describe", "token": "secret"}).encode() + b"\n")
+        await writer.drain()
+        scene = json.loads(await next_line(reader))
+        registered = list(bridge_server.tcp_clients.values())
+        bridge_server.forward_telemetry_to_raw({"type": "telemetry", "robot": 0, "q": [0.2]}, "default")
+        heard_after = json.loads(await next_line(reader))
+        return before[0], heard_before, scene, registered, heard_after
+
+    clients_before, heard_before, scene, registered, heard_after = run_lan_tcp(monkeypatch, scenario)
+    assert clients_before == {} and heard_before is None
+    assert scene["type"] == "scene"
+    assert registered == ["default"]
+    assert heard_after["q"] == [0.2]
+
+
+def test_lan_tcp_client_with_a_wrong_token_is_refused_and_never_registered(monkeypatch):
+    seen_rooms = []
+
+    async def scenario(reader, writer, bridge_server):
+        real = bridge_server.broadcast_status
+        monkeypatch.setattr(bridge_server, "broadcast_status", lambda room="default": (seen_rooms.append(room), real(room)))
+        writer.write(json.dumps({"type": "describe", "room": "bench-a", "token": "guess"}).encode() + b"\n")
+        await writer.drain()
+        refusal = json.loads(await next_line(reader))
+        closed = await next_line(reader) == b""
+        return refusal, closed, dict(bridge_server.tcp_clients)
+
+    refusal, closed, clients = run_lan_tcp(monkeypatch, scenario)
+    assert refusal == {"type": "error", "error": "unauthorized"}
+    assert closed and clients == {}
+    assert seen_rooms == []  # it never counted as a controller, in any room

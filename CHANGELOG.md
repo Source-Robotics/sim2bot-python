@@ -139,6 +139,10 @@ everything from 0.1 keeps working with older tabs.
   reads telemetry stays registered. A UDP script from 0.1 that sends nothing
   for 30 s stops receiving telemetry until it sends again; bridges from 0.1
   ignore the keepalive.
+- A raw TCP client on a LAN-bound bridge received its room's telemetry, and
+  counted as a controller, from the moment it connected, before its first
+  message had shown the token. It now gets nothing until it has. Same-machine
+  clients are unchanged. See *Access* in `docs/protocol.md`.
 - Two Sim2Bot tabs in one room (a duplicate tab, or local and staging both on
   the default room): controllers heard both tabs' telemetry, so `state()`
   alternated between two simulations under one robot index, and every scene

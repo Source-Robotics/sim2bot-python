@@ -28,6 +28,21 @@ after every scene edit) does not make it the newest; reconnecting it does. When
 it disconnects, the newest remaining tab takes over and the room's controllers
 receive that tab's `scene`.
 
+## Access
+
+Clients on the same machine need no token. A bridge bound to a LAN interface
+accepts any other client only with its token (`SIM2BOT_BRIDGE_TOKEN`):
+
+- WebSocket: an `Authorization: Bearer <token>` or `X-Sim2Bot-Token` header, or
+  a `token` query parameter. Without it the connection is closed with code 1008.
+- TCP: the first message carries `"token": "<token>"` (`authToken`, `apiKey`
+  and `api_key` also work). Until it does, the connection receives nothing and
+  is not counted as a controller. A first message without the right token gets
+  `{"type": "error", "error": "unauthorized"}` and the connection is closed.
+- UDP: every datagram carries the token; any other datagram is ignored.
+
+The bridge removes the token before relaying a message.
+
 ## Delivery
 
 The bridge sends each connection its messages from that connection's own queue,
