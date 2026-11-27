@@ -1,9 +1,10 @@
 """Buttons, switches and status lines a script shows inside Sim2Bot.
 
-A panel sits over the top right of the 3D view in the Sim2Bot tab. Pressing
-one of its buttons runs a Python function in your script; while it runs, the
-panel shows the script is busy and its other buttons wait. The panel goes away
-when the script ends.
+A panel appears in the Sim2Bot tab's bridge thumbnail, at the bottom left of
+the work area, which opens on it when the script first shows it. Pressing one
+of its buttons runs a Python function in your script; while it runs, that
+button shows a spinner and how long it has been running, its other buttons
+wait, and a `stop_button()` appears. The panel goes away when the script ends.
 
     from sim2bot import Sim
 

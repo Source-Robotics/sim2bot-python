@@ -2172,25 +2172,61 @@ class Sim:
             }
         )
 
-    def reset(self, robot: RobotRef = 0) -> None:
-        """Reset simulation state and release an addressed external command.
+    def reset(self, robot: RobotRef = 0, *, seed: Optional[int] = None) -> Optional[int]:
+        """Reset the scene, lay out its spawn areas, and release a robot's command.
+
+        The same reset as the app's toolbar: back to the start (or to the active
+        scene snapshot), then every spawn area lays its objects out anew, and
+        every goal starts over. With a ``seed`` the layout is that seed's, so
+        ``reset(seed=7)`` makes the same layout every time in the same scene.
 
         Args:
-            robot: Robot whose external command ownership should be released.
+            robot: Robot whose external command is released, and whose
+                trajectory stops.
+            seed: Layout seed, a whole number from 0. A new one when left out.
 
         Returns:
-            Reset is requested asynchronously.
+            The layout's seed, or ``None`` when the scene has no spawn area or
+            the browser predates zones (then the reset is only requested, as
+            before, and does not wait).
 
         Raises:
+            UnsupportedError: If ``seed`` is given and the browser predates zones.
             RuntimeError: If the client is not connected.
-            ConnectionClosed: If the WebSocket closes while sending the command.
-            OSError: If the selected transport cannot send the command.
+            ConnectionClosed: If the WebSocket closes while sending.
+
+        Example:
+            ```python
+            goal = sim.scene.zone("Goal")
+            successes = 0
+            for trial in range(50):
+                sim.reset(seed=trial)
+                run_policy(sim)
+                successes += goal.met
+            ```
 
         Warning:
-            The current MuJoCo reset is scene-wide, so other robots and dynamic
-            objects are also reset even though command release is addressed.
+            The MuJoCo reset is scene-wide, so other robots and dynamic objects
+            are also reset even though command release is addressed.
         """
+        # A plain reset asks nothing first when the browser's methods are not
+        # known yet: the reset command lays the spawn areas out too, it just
+        # does not wait or say the seed.
+        app = self._app_info() if seed is not None else (self._scene or {}).get("app")
+        methods = app.get("methods") if isinstance(app, dict) else None
+        if isinstance(methods, list) and "scene.reset" in methods:
+            info = self._info_for_checks(robot)
+            params: dict = {"robot": info.id} if info is not None and info.id else {}
+            if seed is not None:
+                if int(seed) < 0:
+                    raise ValueError("seed must be a whole number from 0")
+                params["seed"] = int(seed)
+            value = self.request("scene.reset", params, timeout=30.0).result.get("seed")
+            return int(value) if value is not None else None
+        if seed is not None:
+            raise UnsupportedError("This Sim2Bot tab predates zones and reset(seed=...); reload it to get the newest app.")
         self._send({"type": "reset", "robot": self._address(robot)})
+        return None
 
     def stop(self, robot: RobotRef = 0) -> None:
         """Hold one robot at its current joint pose.

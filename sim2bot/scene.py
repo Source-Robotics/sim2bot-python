@@ -342,8 +342,9 @@ class ObjectHandle(_Item):
         """Put the object's centre exactly at ``position`` (metres, world frame).
 
         Unlike [`move`][sim2bot.scene.ObjectHandle.move] there is no placement
-        logic: no resting on surfaces, no overlap checks. The scene is rebuilt,
-        as when you drag an object with the gizmo, so it starts at rest.
+        logic: no resting on surfaces, no overlap checks. The object is there at
+        once and starts at rest; it is also its new starting place, where a
+        reset puts it.
         """
         params: dict = {"object": self._require_id(), "position": _vector(position, "position")}
         if quat_xyzw is not None:
@@ -410,6 +411,87 @@ class LightHandle(_Item):
     ) -> "LightHandle":
         self._scene._update(self, at=_vector(at, "at"), look_at=_ref(look_at), color=_color(color), intensity=intensity, name=name)
         return self
+
+
+class Zone:
+    """A spawn area or a goal: a box in the scene that physics never sees.
+
+    A **spawn area** lays out the objects it holds somewhere inside at every
+    reset: upright, apart, clear of what else stands in it, from a seed. A
+    **goal** is met once its object has stayed inside for its hold time; it can
+    move with an object, such as a basket. Camera images never show a zone.
+
+    Get one from [`Scene.add_zone`][sim2bot.scene.Scene.add_zone],
+    [`Scene.zones`][sim2bot.scene.Scene.zones] or
+    [`Scene.zone`][sim2bot.scene.Scene.zone].
+    """
+
+    def __init__(self, scene: "Scene", data: dict) -> None:
+        self._scene = scene
+        self.data: dict = dict(data)
+
+    @property
+    def id(self) -> str:
+        return str(self.data.get("id"))
+
+    @property
+    def name(self) -> str:
+        return str(self.data.get("name") or self.id)
+
+    @property
+    def role(self) -> str:
+        """``"spawn"`` or ``"goal"``."""
+        return str(self.data.get("role"))
+
+    @property
+    def position(self) -> tuple[float, float, float]:
+        """The box's centre, metres, world frame (where it was set; a goal that moves with an object follows it)."""
+        x, y, z = self.data.get("position") or (0.0, 0.0, 0.0)
+        return (float(x), float(y), float(z))
+
+    @property
+    def size(self) -> tuple[float, float, float]:
+        """Width, depth and height in metres."""
+        x, y, z = self.data.get("size") or (0.0, 0.0, 0.0)
+        return (float(x), float(y), float(z))
+
+    def refresh(self) -> "Zone":
+        """Read this zone again from the browser (a goal's state changes as the simulation runs)."""
+        for item in self._scene._zone_list():
+            if item.get("id") == self.id:
+                self.data = dict(item)
+                return self
+        raise SceneError(f"The zone {self.name!r} is no longer in the scene.", code="unknown_ref")
+
+    @property
+    def met(self) -> bool:
+        """A goal: whether it has been met since the last reset. Reads the browser each time.
+
+        Met stays met until the scene is reset, even if the object leaves the
+        box again. Always ``False`` for a spawn area.
+        """
+        return bool(self.refresh().data.get("met"))
+
+    @property
+    def inside(self) -> bool:
+        """A goal: whether its object is inside the box right now. Reads the browser each time."""
+        return bool(self.refresh().data.get("inside"))
+
+    @property
+    def met_at(self) -> Optional[float]:
+        """A goal: the simulation time (seconds) it was met, or ``None``."""
+        value = self.refresh().data.get("met_at")
+        return float(value) if value is not None else None
+
+    def remove(self) -> None:
+        """Take the zone out of the scene."""
+        self._scene._sim.request("zone.remove", {"zone": self.id})
+
+    def __bool__(self) -> bool:
+        return True
+
+    def __repr__(self) -> str:
+        return f"Zone({self.name!r}, role={self.role!r})"
 
 
 # -- the scene -------------------------------------------------------------------
@@ -829,6 +911,100 @@ class Scene:
         )
         self._submit([edit], handles)
         return handles
+
+    def add_zone(
+        self,
+        name: Optional[str] = None,
+        *,
+        at: Optional[Vector] = None,
+        on: Optional[Ref] = None,
+        around: Optional[Ref] = None,
+        size: Optional[Vector] = None,
+        spawn: Optional[Sequence[Ref]] = None,
+        done_when: Any = None,
+        hold: float = 0.5,
+        turn: Union[str, float, None] = None,
+        seed: Optional[int] = None,
+        yaw_deg: Optional[float] = None,
+    ) -> Zone:
+        """Add a spawn area, or (with ``done_when``) a goal.
+
+        A spawn area lays out its objects anew at every
+        [`Sim.reset`][sim2bot.client.Sim.reset]; a goal says when a task is
+        done. The same zones as the app's Add menu › Zones.
+
+        Args:
+            name: Its name in the Scene Tree. Defaults to "Spawn area" or "Goal".
+            at: Where its floor is: ``(x, y)`` on the floor, ``(x, y, z)``, or
+                ``(x, y)`` on top of ``on``.
+            on: Stand it on this object (a table), centred unless ``at`` says where.
+            around: A goal only: wrap this object (a basket) and move with it.
+            size: Width, depth and height in metres. Defaults to 0.3 × 0.3 × 0.12
+                for a spawn area, 0.2 × 0.2 × 0.15 for a goal, or the object's
+                own size with ``around``.
+            spawn: The objects to lay out. Defaults to the free objects standing
+                where the zone goes.
+            done_when: Makes it a goal: the object that must be inside. A tuple
+                ``(obj, "inside")`` reads the same.
+            hold: A goal: seconds the object must stay inside.
+            turn: A spawn area: how much an object may turn about the vertical:
+                ``"any"`` (the default), ``"keep"``, or at most this many degrees
+                either way.
+            seed: A spawn area: the same layout at every reset. Leave it out for
+                a new layout each time, from the reset's seed.
+            yaw_deg: Turn the box about the vertical.
+
+        Returns:
+            The [`Zone`][sim2bot.scene.Zone].
+
+        Raises:
+            SceneError: An object that cannot be laid out (a table, a fixed
+                object), an unknown object, or a zone name already taken.
+
+        Example:
+            ```python
+            area = scene.add_zone("spawn area", on="table", spawn=["apple", "can"])
+            goal = scene.add_zone("basket goal", around="basket", done_when="apple", hold=0.5)
+            for trial in range(50):
+                sim.reset(seed=trial)
+                run_policy(sim)
+                print(trial, goal.met)
+            ```
+        """
+        if isinstance(done_when, (tuple, list)) and len(done_when) == 2 and done_when[1] == "inside":
+            done_when = done_when[0]
+        if around is not None and done_when is None:
+            raise ValueError("around makes a goal: say which object must be inside with done_when=")
+        params = {
+            "role": "goal" if done_when is not None else "spawn",
+            "name": name,
+            "at": _vector(at, "at"),
+            "on": _ref(on),
+            "around": _ref(around),
+            "size": _vector(size, "size"),
+            "objects": [_ref(item) for item in spawn] if spawn is not None else None,
+            "done_when": _ref(done_when),
+            "hold": float(hold) if done_when is not None else None,
+            "turn": turn if isinstance(turn, str) or turn is None else float(turn),
+            "seed": int(seed) if seed is not None else None,
+            "yaw_deg": float(yaw_deg) if yaw_deg is not None else None,
+        }
+        result = self._sim.request("zone.add", {key: value for key, value in params.items() if value is not None}).result
+        return Zone(self, result.get("zone") or {})
+
+    def _zone_list(self) -> list[dict]:
+        return list(self._sim.request("zone.list", {}).result.get("zones") or [])
+
+    def zones(self) -> list[Zone]:
+        """Every zone in the scene, goals with their state now."""
+        return [Zone(self, item) for item in self._zone_list()]
+
+    def zone(self, ref: str) -> Zone:
+        """One zone by name or id."""
+        for item in self._zone_list():
+            if ref in (item.get("id"), item.get("name")):
+                return Zone(self, item)
+        raise SceneError(f"There is no zone called {ref!r}.", code="unknown_ref")
 
     def remove(self, *items: Ref) -> SceneReport:
         """Remove items (handles, ids or names)."""

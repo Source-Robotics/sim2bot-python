@@ -55,6 +55,7 @@ from .scene import (
     Scene,
     SceneReport,
     SettleReport,
+    Zone,
 )
 
 __all__ = [
@@ -74,6 +75,7 @@ __all__ = [
     "ObjectHandle",
     "CameraHandle",
     "LightHandle",
+    "Zone",
     "Contact",
     "Panel",
     "Button",

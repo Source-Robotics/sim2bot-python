@@ -202,8 +202,9 @@ the camera's intrinsics. `.array()`, `.points()` and `.mask()` need NumPy.
 
 ## Panels: buttons in the Sim2Bot tab
 
-A script can put its own panel over the 3D view, so a demo runs from a button
-instead of the terminal:
+A script can put its own panel in the Sim2Bot tab (inside the bridge
+thumbnail at the bottom left), so a demo runs from a button instead of the
+terminal:
 
 ```python
 with Sim(auto_bridge=True, wait_for_sim=True) as sim:

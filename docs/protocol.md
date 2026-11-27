@@ -299,8 +299,12 @@ removed; an index does not.
 | `robot.ik` | `robot?`, `poses[]` (1–400: `position`, `orientation?` `[x, y, z, w]`), `seed?` (arm joints) | `q[]`, `ok[]`, `position_error[]` (m), `rotation_error[]` (rad), `near_singular[]`. Nothing moves. Each pose is solved from the previous solution (the first from `seed`, or the live arm), so a dense path comes back continuous |
 | `object.attach` | `object`, `robot?` | `object`, `robot` (a kinematic grasp in that robot's hand) |
 | `object.release` | — | `released` |
-| `object.set_pose` | `object`, `position` (centre, m), `quat_xyzw?` | `object`, `position` |
+| `object.set_pose` | `object`, `position` (centre, m), `quat_xyzw?` | `object`, `position`. A free object is there at once, at rest; it is also where a reset puts it |
 | `object.force` | `object`, `force` [N, world], `duration?` (s) | `object` |
+| `scene.reset` | `robot?`, `seed?` (a whole number from 0) | `seed` (the spawn areas' layout seed, or null when there are none), `placed[]`, `missing[]` (ids that did not fit). The toolbar's reset: back to the start or the active snapshot, every spawn area laid out from `seed` (a new one when absent), every goal started over, and the robot's command and trajectory released |
+| `zone.add` | `role` (`spawn` or `goal`), `name?`, where: `at` ([x, y] or [x, y, z], the zone's floor) or `on` (an object, with `at` [x, y] on it) or, a goal only, `around` (an object it wraps and moves with); `size?` [w, d, h] m, `yaw_deg?`. Spawn: `objects?` (defaults to the free objects standing there), `turn?` (`any`, `keep`, or the most in degrees), `seed?`. Goal: `done_when` (the object that must be inside), `hold?` (s, default 0.5) | `zone` (as in `zone.list`) |
+| `zone.list` | — | `zones[]`: `id`, `name`, `role`, `position`, `yaw_deg`, `size`; spawn: `objects[]`, `turn`, `turn_limit_deg`, `seed`; goal: `done_when`, `hold_seconds`, `moves_with`, `inside`, `met`, `met_at` (simulation s) |
+| `zone.remove` | `zone` (a name or id) | `removed` |
 | `ui.set` | `panel` (below), `ttl?` (s, 1–60, default 15) | `panel` (its id), `ttl` |
 | `ui.clear` | `panel` (an id) | `panel`, `cleared` |
 
@@ -368,8 +372,8 @@ editing and applying round-trips without changing ids.
 
 ### Script panels
 
-A script can show a panel of controls over the 3D view (`Sim.panel()` in the
-SDK). `ui.set` draws or redraws a whole panel; the browser keeps it for `ttl`
+A script can show a panel of controls in the Sim2Bot tab, inside its bridge
+thumbnail (`Sim.panel()` in the SDK). `ui.set` draws or redraws a whole panel; the browser keeps it for `ttl`
 seconds, so the script sends it again every few seconds while it runs and a
 script that dies leaves nothing behind for long. `ui.set` and `ui.clear` are
 answered at once, even while a long request from the same script is still
