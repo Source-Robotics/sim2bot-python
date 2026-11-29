@@ -230,6 +230,9 @@ redraws it. `examples/buttons.py` is the full pick-and-place version.
 
 ## Agents: `sim2bot mcp`
 
+**Experimental.** The MCP server has unit tests but has not yet been tried by
+hand with an agent; expect rough edges.
+
 `sim2bot mcp` is an [MCP](https://modelcontextprotocol.io/) server, so Claude,
 Cursor and other agents can build scenes for you ("a table with an apple on it
 and a Franka beside it"). Add it to the client's MCP configuration:
